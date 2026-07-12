@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Quoridor · barricade.gg live</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <h1>barricade.gg <span class="sub">· live bridge</span></h1>
+    <nav class="cfg"><a href="/" style="color:#6fa8f0">← main app</a></nav>
+  </header>
+
+  <main>
+    <!-- ===== LEFT: bridge status ===== -->
+    <aside class="panel side left">
+      <div class="controls">
+        <h3>Bridge</h3>
+        <div id="br-conn" class="statline muted">no bridge running</div>
+        <div id="br-mode" class="statline"></div>
+        <div id="br-game" class="statline"></div>
+        <div id="br-colors" class="statline"></div>
+
+        <h3>Clocks</h3>
+        <div class="row clockrow">
+          <span class="wcount p0"><span class="dot"></span><b id="br-clock-red">—</b></span>
+          <span class="wcount p1"><span class="dot"></span><b id="br-clock-blue">—</b></span>
+        </div>
+        <div id="br-tc" class="statline muted"></div>
+
+        <h3>Last decision</h3>
+        <div id="br-last" class="statline mono"></div>
+        <div id="br-source" class="statline"></div>
+
+        <h3>Result</h3>
+        <div id="br-result" class="statline"></div>
+      </div>
+      <div class="credit">This page mirrors the game the barricade bridge
+      (<span class="mono">barricade/play_barricade.js</span>) is playing on
+      barricade.gg. Start it from a terminal; everything here updates live.</div>
+    </aside>
+
+    <!-- ===== CENTER: mirrored board ===== -->
+    <section class="board-wrap">
+      <div class="statusbar">
+        <div class="turn" id="turn-line">—</div>
+        <div class="walls">
+          <span class="wcount p0"><span class="dot"></span><b id="w0">10</b></span>
+          <span class="wcount p1"><span class="dot"></span><b id="w1">10</b></span>
+          <span class="ply">ply <b id="ply">0</b></span>
+        </div>
+      </div>
+      <div id="board" aria-label="Mirrored barricade.gg board"></div>
+      <div id="banner" class="banner hidden"></div>
+      <div class="lastmove" id="last-move"></div>
+    </section>
+
+    <!-- ===== RIGHT: live analysis (same live source as the main app) ===== -->
+    <aside class="panel side right">
+      <div class="think" id="live-panel">
+        <h3>Analysis <span id="live-sims" class="mono muted h3right"></span></h3>
+        <div class="evalbar-wrap"><div id="live-evalbar"></div></div>
+        <div id="live-eval" class="engine-value mono"></div>
+        <table id="live-top" class="engine-top"></table>
+        <div id="live-nps" class="mono muted small"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/barricade_live.js"></script>
+</body>
+</html>

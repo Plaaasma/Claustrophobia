@@ -1,0 +1,27 @@
+# Quoridor AlphaZero — Python dependencies.
+#
+# PyTorch is required for the network / inference modules. wandb is required
+# only by the Phase-4 logging sidecar (quoridor_az.wandb_bridge); it is imported
+# lazily there, so `import quoridor_az` works even without wandb installed.
+#
+# Validated locally on torch 2.10.0+cu128 (Python 3.12.10, CUDA available).
+# The >=2.0 floor is the minimum API level this code relies on (kaiming_normal_,
+# BatchNorm2d, F.relu, torch.tanh — all stable well before 2.0, so any modern
+# 2.x works).
+#
+# IMPORTANT: a plain `pip install -r requirements.txt` from default PyPI pulls a
+# CPU-only wheel, which makes the Phase-2.3 GPU forward-pass criterion impossible
+# to satisfy on the farm. To get the validated CUDA build, install torch from the
+# CUDA index FIRST, then the rest of this file:
+#   pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
+# (Match the +cuXXX tag to the box's driver; cu128 is the validated dev build.)
+torch>=2.0
+
+# Weights & Biases — used by quoridor_az.wandb_bridge to tail the Rust-emitted
+# NDJSON metrics stream and forward it to W&B. Pinned to the 0.16–0.19 series
+# (define_metric + BooleanOptionalAction sidecar rely on this API surface).
+wandb>=0.16,<0.20
+
+# Test runner (optional): the test module also runs standalone via `python
+# tests/test_network.py`, so pytest is not strictly required.
+# pytest>=7.0

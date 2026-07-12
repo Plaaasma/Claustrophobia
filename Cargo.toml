@@ -1,0 +1,155 @@
+[package]
+name = "quoridor"
+version = "0.1.0"
+edition = "2021"
+description = "Fastest-possible 2-player standard Quoridor move generator (std-only, u128 bitboards)."
+
+# The default build is std-only / zero-dep. `tch` is OPTIONAL and only pulled
+# in under the `nn` feature, so `cargo build` / `cargo test` never link libtorch.
+[dependencies]
+tch = { version = "0.23", optional = true } # 0.23 -> libtorch 2.10 == pip torch 2.10.0+cu128
+# Cross-game batching server channels. OPTIONAL and pulled ONLY under `nn`, so
+# the default std-only/zero-dep build never sees it (crossbeam gives MPMC +
+# `recv_timeout`, the batch-fill coalesce primitive). rayon/parking_lot were
+# evaluated and intentionally omitted — std threads + crossbeam suffice and keep
+# the `nn` dep surface minimal.
+crossbeam-channel = { version = "0.5", optional = true }
+
+[features]
+default = []
+nn = ["dep:tch", "dep:crossbeam-channel"]
+# Opt-in: TF32 for the fp32-on-CUDA path. Compiles a tiny cc shim (the only
+# path that pulls a build-dependency). Off by default, so default/plain-`nn`
+# builds pull no extra crates.
+nn-tf32 = ["nn", "dep:cc"]
+# Opt-in PIPE phase: the self-contained CUDA-graph + stream double-buffer pipeline
+# (csrc/torch_pipe.cpp). Implies nn-tf32 (same cc shim build + channels_last). The
+# pipe is enabled only via QUORIDOR_CUDA_GRAPH / QUORIDOR_DOUBLE_BUFFER and ALWAYS
+# falls back to the eager tch path on any creation/run failure — default off.
+nn-cudagraph = ["nn-tf32"]
+# Opt-in sm_121 custom CUDA inference engine (csrc/sm121/engine.cu, cuDNN + cuBLAS).
+# Composes with `nn` (it reuses the encode/mask machinery and falls back to the
+# torch `TchEvaluator`). build.rs invokes nvcc to compile the engine ONLY on
+# Linux when this feature is on AND a CUDA-13/sm_121 toolchain is present; it is a
+# pure no-op for the default build and on Windows (the feature is simply off
+# there, so `cargo tree --no-default-features` stays `quoridor`-only and the
+# Windows `nn` build never sees nvcc/cudnn). Selection + graceful torch fallback
+# live in `select_evaluator`; the Rust FFI is gated on the `sm121_engine` cfg that
+# build.rs only emits once the static engine actually links.
+nn-sm121 = ["nn"]
+# Opt-in TensorRT inference backend (csrc/trt_pipe.cpp — the probe-green 7x
+# forward path on the GB10 Sparks, docs/trt_probe.md). Implies `nn` (tch stays
+# the reference + fallback path) and pulls `cc` for the C++ shim. build.rs
+# compiles + links the shim ONLY on Linux when the TensorRT headers/libs are
+# found (pip-wheel layout; QUORIDOR_TRT_INCLUDE / QUORIDOR_TRT_LIB override) —
+# a pure no-op on Windows / the default build / a box without TRT (the
+# `trt_engine` cfg is simply not emitted, so the backend module never compiles
+# and runtime selection stays tch). Selected at runtime ONLY by
+# QUORIDOR_BACKEND=trt + QUORIDOR_TRT_ENGINE=<path.plan>, with automatic tch
+# fallback on any create failure. Self-play/eval inference only — the trainer
+# NEVER uses TRT.
+nn-trt = ["nn", "dep:cc"]
+
+# `cc` is compiled ONLY when `nn-tf32` is selected (optional build-dependency).
+[build-dependencies]
+cc = { version = "1", optional = true }
+
+[lib]
+name = "quoridor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+
+[[bin]]
+name = "gen_states"
+path = "src/bin/gen_states.rs" # std-only: emits the large diverse parity sample
+
+[[bin]]
+name = "selfplay"
+path = "src/bin/selfplay.rs"
+required-features = ["nn"] # invisible to the default build, so it never pulls tch
+
+[[bin]]
+name = "gen_selfplay"
+path = "src/bin/gen_selfplay.rs"
+required-features = ["nn"] # Phase 4.1 self-play data generator; needs tch at runtime
+
+[[bin]]
+name = "nnbench"
+path = "src/bin/nnbench.rs"
+required-features = ["nn"] # CUDA bring-up proof + throughput benchmark
+
+[[bin]]
+name = "mctsbench"
+path = "src/bin/mctsbench.rs"
+required-features = ["nn"] # MCTS throughput benchmark (pure-tree / single-search / cross-game)
+
+[[bin]]
+name = "probe_eval"
+path = "src/bin/probe_eval.rs"
+required-features = ["nn"] # standalone gate probe (openings configurable)
+
+[[bin]]
+name = "train"
+path = "src/bin/train.rs"
+required-features = ["nn"] # Phase 4.3 train-step driver; needs tch at runtime
+
+[[bin]]
+name = "eval"
+path = "src/bin/eval.rs"
+required-features = ["nn"] # Phase 4.4 eval match + gating driver; needs tch at runtime
+
+[[bin]]
+name = "train_loop"
+path = "src/bin/train_loop.rs"
+required-features = ["nn"] # Phase 5.1 orchestration loop; needs tch at runtime
+
+[[bin]]
+name = "play"
+path = "src/bin/play.rs"
+required-features = ["nn"] # Phase 5.2 play interface (human-vs-engine / engine-vs-engine); needs tch at runtime
+
+[[bin]]
+name = "webserve"
+path = "src/bin/webserve.rs"
+required-features = ["nn"] # Web app: play-vs-bot + watch self-play in a browser; needs tch at runtime
+
+[[bin]]
+name = "pretrain"
+path = "src/bin/pretrain.rs"
+required-features = ["nn"] # supervised warm-start of a scaled net on the archived corpus
+
+[[bin]]
+name = "seed_selfplay"
+path = "src/bin/seed_selfplay.rs"
+required-features = ["nn"] # targeted self-play from lost barricade games (hint positions)
+
+[[bin]]
+name = "import_games"
+path = "src/bin/import_games.rs" # std-only: community games JSONL -> v2 shards via OUR encoder
+
+[[bin]]
+name = "sprt"
+path = "src/bin/sprt.rs"
+required-features = ["nn"] # SPRT between two search configs of the same net (batched-search A/B)
+
+[[bin]]
+name = "sentinel"
+path = "src/bin/sentinel.rs"
+required-features = ["nn"] # per-promotion absolute-strength sentinel (frozen-anchor gate; NOT wired into the trainer loop)
+
+[[bin]]
+name = "trt_accept"
+path = "src/bin/trt_accept.rs"
+required-features = ["nn-trt"] # TRT engine acceptance gate: N=8192 masked-argmax vs tch fp32 (Spark-only)
+
+# Tuned for raw speed. panic=abort removes unwinding tables from the hot
+# get_unchecked/index sites. Cargo automatically rebuilds the test/bench
+# harness with panic=unwind, so `cargo test --release` still works.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
