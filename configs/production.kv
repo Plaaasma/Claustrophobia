@@ -1,0 +1,91 @@
+# Quoridor AlphaZero — production training config (post-audit, 2026-07-01).
+# Sized for the DGX Spark (GB10, 20 cores) on the torch-fp32 inference path.
+# Loaded by `train_loop`; QUORIDOR_* env vars still override any line below.
+# Paths are relative to the repo root (~/Quoridor). champion_path is a COPY of the
+# canonical net — promotions overwrite it IN PLACE, so the pristine
+# python/artifacts/model.pt is never touched.
+
+# ---- run ----
+seed = 20260630
+device = cuda
+iterations = 1000
+
+# ---- paths ----
+champion_path = runs/prod/champion.pt
+challenger_path = runs/prod/challenger.pt
+varstore_path = none
+metrics_path = runs/prod/metrics.jsonl
+
+# ---- self-play ----
+games_per_iter = 64
+# 100 (up from the wall-spam-bootstrap 60): mean decisive game is ~50 plies, so
+# only genuinely long strategic games are affected; fewer proxy-valued
+# truncations (~19% at cap 60) and less ply-aliasing noise in the value head.
+move_cap = 100
+use_root_noise = true
+selfplay.c_puct = 1.5
+selfplay.n_sims = 800
+# AZ scales alpha by branching: chess ~35 moves -> 0.3; Quoridor ~131 legal at
+# the start -> ~0.1-0.15. 0.3 was chess-scale and over-noised the root priors.
+selfplay.dirichlet_alpha = 0.15
+selfplay.dirichlet_epsilon = 0.25
+selfplay.tau_init = 1.0
+selfplay.tau_final = 0.001
+selfplay.cutoff_moves = 30
+# Resignation (Lc0 recipe): a hopeless side resigns, saving the compute of
+# playing out lost games; 10% of games hold resignation out (played to the end)
+# so the false-positive rate stays measurable in the data. Threshold -0.80 (not
+# -0.90) because DISCOUNTED value targets (below) sit above -1 when the loss is
+# still plies away: -0.80 ~= resign when the loss is within ~22 plies at 0.99.
+selfplay.resign_enabled = true
+selfplay.resign_threshold = -0.8
+selfplay.resign_playout_fraction = 0.1
+selfplay.workers = 16
+selfplay.coalesce_us = 500
+# Within-tree virtual-loss batching: 16 games x 8-leaf waves = 128-batch GPU
+# forwards with only 16 threads (~4x self-play throughput on GB10). Also reused
+# by the parallel eval match. Set to 1 for the exact single-leaf path.
+selfplay.batch_l = 8
+# Lc0-style tree reuse: the played move's subtree seeds the next ply's search
+# (~1.5-2x effective sims per move for free).
+selfplay.tree_reuse = true
+# Wall-less race = decided foot race: play the optimal shortest-path move with a
+# one-hot policy sample instead of searching (perfect racing supervision, free).
+selfplay.race_shortcut = true
+# "Win faster" signal: decisive value targets decay gamma^(plies-to-end), so a
+# win in 20 outvalues a win in 80 — the value head learns to CONVERT winning
+# positions instead of shuffling (the classic AZ blind spot seen vs gorisanson).
+selfplay.value_discount = 0.99
+
+# ---- buffer ----
+buffer_capacity = 150000
+
+# ---- training ----
+train.steps_per_iter = 128
+train.batch_size = 256
+train.mirror_prob = 0.5
+# 3e-4 peak (not 1e-3): this run RESUMES a converged champion — a full-peak
+# cosine restart demonstrably wrecked the net (0.146 eval win-rate post-resume)
+# and wasted hours re-recovering. Fresh-from-scratch runs can use 1e-3.
+train.lr = 0.0003
+train.weight_decay = 0.0001
+train.grad_clip_norm = 2.0
+train.optimizer = adam
+# total = iterations * steps_per_iter = 500 * 128 = 64000 global steps.
+train.schedule = cosine:total=128000,min_lr=0.00005,warmup=500
+
+# ---- eval + gating ----
+# The eval match now runs PARALLEL + BATCHED (run_parallel_eval_match: two
+# BatchingServers, workers x batch_l waves — self-play throughput), so a real
+# gate is affordable: 100 games @ 320 sims. At 24 games the old gate promoted an
+# EQUAL challenger ~27% of the time (SE ~0.10); at 100 games SE ~0.05 and a
+# 50-Elo-worse challenger passes <1% of the time. Eval sims now match self-play
+# sims (same search regime as data generation).
+eval_every = 6
+eval.n_games = 100
+eval.n_sims = 800
+eval.move_cap = 200
+# Both roles race optimally once walls are gone (game already decided there).
+eval.race_shortcut = true
+gating.win_threshold = 0.55
+gating.min_games = 20

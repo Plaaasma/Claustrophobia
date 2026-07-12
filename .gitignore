@@ -1,0 +1,12 @@
+/target
+**/__pycache__/
+*.pt
+*.plan
+*.onnx
+*.ckpt
+*.log
+wandb/
+runs/prod*/
+runs/farm/
+runs/corpus*/
+node_modules/

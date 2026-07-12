@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Quoridor · AlphaZero bot</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <h1>Quoridor <span class="sub">· AlphaZero bot</span></h1>
+    <nav style="margin-left:auto;margin-right:14px"><a href="/external" style="color:#6fa8f0;font-size:13px">external site live →</a></nav>
+    <div id="engine-cfg" class="cfg" style="margin-left:0"></div>
+  </header>
+
+  <main>
+    <!-- ===== LEFT: setup + controls ===== -->
+    <aside class="panel side left">
+      <div class="controls">
+        <h3>Players</h3>
+        <div class="row">
+          <label for="red-ctrl"><span class="chip red"></span>Red</label>
+          <select id="red-ctrl">
+            <option value="human">Human</option>
+            <option value="bot" selected>Our Bot</option>
+            <option value="gorisanson">gorisanson AI</option>
+            <option value="ishtar">Ishtar (online)</option>
+            <option value="ka">Ka (local)</option>
+            <option value="titanium">Titanium (local)</option>
+            <option value="zeroink">Zero-Ink (online)</option>
+          </select>
+        </div>
+        <div class="row">
+          <label for="blue-ctrl"><span class="chip blue"></span>Blue</label>
+          <select id="blue-ctrl">
+            <option value="human">Human</option>
+            <option value="bot">Our Bot</option>
+            <option value="gorisanson" selected>gorisanson AI</option>
+            <option value="ishtar">Ishtar (online)</option>
+            <option value="ka">Ka (local)</option>
+            <option value="titanium">Titanium (local)</option>
+            <option value="zeroink">Zero-Ink (online)</option>
+          </select>
+        </div>
+        <p class="legend">Red = P0, starts rank 1 → goal 9 · Blue = P1, starts rank 9 → goal 1</p>
+
+        <h3>Strength</h3>
+        <div class="row">
+          <label for="bot-budget-mode">Bot budget</label>
+          <select id="bot-budget-mode" title="Sims: fixed search size. Move time: think for a fixed number of seconds">
+            <option value="sims" selected>Sims</option>
+            <option value="movetime">Move time</option>
+          </select>
+        </div>
+        <div class="row">
+          <label for="bot-sims" id="bot-sims-label">Bot sims</label>
+          <input id="bot-sims" type="number" min="1" max="100000" step="50" value="1600" list="sim-presets" />
+          <datalist id="sim-presets">
+            <option value="400"></option><option value="1600"></option>
+            <option value="10000"></option><option value="80000"></option>
+          </datalist>
+          <datalist id="movetime-presets">
+            <option value="1"></option><option value="5"></option>
+            <option value="15"></option><option value="60"></option>
+          </datalist>
+        </div>
+        <div class="row">
+          <label for="bot-device">Bot device</label>
+          <select id="bot-device">
+            <option value="gpu" selected>GPU</option>
+            <option value="cpu">CPU</option>
+          </select>
+        </div>
+        <div class="row">
+          <label for="engine-sims" title="Exact search budget (sims/visits/nodes) for engines that accept one: gorisanson, Ishtar, Ka, Zero-Ink. Leave EMPTY to use the Opponent lvl preset; a value here overrides it. Titanium always uses the preset.">sims</label>
+          <input id="engine-sims" type="number" min="1" max="1000000" step="100" placeholder="preset" list="engine-sims-presets" />
+          <datalist id="engine-sims-presets">
+            <option value="800"></option><option value="3000"></option><option value="10000"></option>
+          </datalist>
+        </div>
+        <div class="row">
+          <label for="online-strength">Opponent lvl</label>
+          <select id="online-strength" title="Strength preset for Titanium (depth/time). For gorisanson/Ishtar/Ka/Zero-Ink the sims box above sets the exact budget.">
+            <option value="intuition">Intuition</option>
+            <option value="short" selected>Short</option>
+            <option value="medium">Medium</option>
+            <option value="long">Long</option>
+          </select>
+        </div>
+
+        <h3>Game</h3>
+        <div class="row btnrow">
+          <button id="btn-new" class="btn primary">New</button>
+          <button id="btn-start" class="btn">Start</button>
+          <button id="btn-pause" class="btn" disabled>Pause</button>
+          <button id="btn-step" class="btn">Step</button>
+        </div>
+        <div class="row">
+          <label for="speed">Speed</label>
+          <input id="speed" type="range" min="0" max="1500" step="100" value="350" />
+          <span id="speed-val" class="mono muted">350 ms</span>
+        </div>
+        <p class="hint">Human turns: click a highlighted square to move, a groove to
+        place a wall. Bot turns auto-advance while running.</p>
+      </div>
+
+      <div class="credit" id="credit">
+        gorisanson AI: <a href="https://github.com/gorisanson/quoridor-ai" target="_blank" rel="noopener">github</a> (MIT, client-side)
+        · Ishtar: <a href="https://quoridor-ai.netlify.app/" target="_blank" rel="noopener">quoridor-ai</a> (websocket) · Ka: local (<a href="https://github.com/sugiyama2718/Quoridor" target="_blank" rel="noopener">open source</a>, netlify model on this box)
+      </div>
+    </aside>
+
+    <!-- ===== CENTER: the board ===== -->
+    <section class="board-wrap">
+      <div class="statusbar">
+        <div class="turn" id="turn-line">—</div>
+        <div class="walls">
+          <span class="wcount p0"><span class="dot"></span><b id="w0">10</b></span>
+          <span class="wcount p1"><span class="dot"></span><b id="w1">10</b></span>
+          <span class="ply">ply <b id="ply">0</b></span>
+        </div>
+      </div>
+      <div id="board" aria-label="Quoridor board"></div>
+      <div id="banner" class="banner hidden"></div>
+      <div class="lastmove" id="last-move"></div>
+    </section>
+
+    <!-- ===== RIGHT: live analysis + last verdict ===== -->
+    <aside class="panel side right">
+      <div class="think" id="live-panel" style="display:none">
+        <h3>Analysis <span id="live-sims" class="mono muted h3right"></span></h3>
+        <div class="evalbar-wrap">
+          <div id="live-evalbar"></div>
+        </div>
+        <div id="live-eval" class="engine-value mono"></div>
+        <table id="live-top" class="engine-top"></table>
+        <div id="live-nps" class="mono muted small"></div>
+      </div>
+
+      <div class="think">
+        <h3>Bot's last move</h3>
+        <div id="engine-move" class="engine-move">—</div>
+        <div id="engine-value" class="engine-value"></div>
+        <table id="engine-top" class="engine-top"></table>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/online_engine.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{"moves": ["e2", "e8", "e3", "e7", "e4", "e6"], "count": 15286}
+{"moves": ["e2", "d2v", "e3", "e3h", "f3", "e8"], "count": 1007}
+{"moves": ["e2", "d3h", "f2", "e8", "f3", "f3h"], "count": 688}
+{"moves": ["e2", "e3h", "d2", "e8", "d3", "c3h"], "count": 668}
+{"moves": ["e2", "e8", "e3", "d3h", "f3", "f3h"], "count": 661}
+{"moves": ["e2", "d2v", "e3", "e3h", "f3", "g3h"], "count": 390}
+{"moves": ["e2", "d3h", "e3", "e2v", "d3", "e8"], "count": 266}
+{"moves": ["e2", "e3h", "e3", "d2v", "f3", "e8"], "count": 223}
+{"moves": ["e2", "e3h", "e3", "e8", "d3", "c3h"], "count": 200}
+{"moves": ["e2", "d3h", "e3", "e8", "f3", "f3h"], "count": 190}
+{"moves": ["e2", "e3h", "e3", "d2v", "f3", "g3h"], "count": 86}
+{"moves": ["e2", "d3h", "e3", "e2v", "d3", "b3h"], "count": 72}
+{"moves": ["e2", "d2v", "e3", "e3h", "f3", "f2v"], "count": 68}
+{"moves": ["e2", "d2v", "e3", "e3h", "e6h", "e8"], "count": 61}
+{"moves": ["e2", "d3h", "f2", "d9"], "count": 37}
