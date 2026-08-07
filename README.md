@@ -8,7 +8,9 @@ A superhuman [Quoridor](https://en.wikipedia.org/wiki/Quoridor) engine — Alpha
 
 ## Play against it in 10 minutes
 
-You need: a PC with a reasonably modern NVIDIA GPU (CPU works too, just slower), ~5 GB of disk.
+**Zero-install option:** play it right now at **[claustrophobia.dev](https://claustrophobia.dev)** — the hosted engine, plus analysis tools for reviewing your games.
+
+Prefer to run it locally? You need: a PC with a reasonably modern NVIDIA GPU (CPU works too, just slower), ~5 GB of disk.
 
 ### 1. Install the two toolchains
 
