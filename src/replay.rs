@@ -29,12 +29,26 @@
 use std::collections::VecDeque;
 
 use crate::action::mirror_action;
-use crate::encode::mirror_state_into;
+use crate::encode::{mirror_state20_into, mirror_state_into, TENSOR_LEN20};
 use crate::{Rng, Sample, ACTION_COUNT, TENSOR_LEN};
+
+/// Mirror an encoded state of EITHER supported width: dispatches on the slice
+/// length to [`mirror_state_into`] (16-plane) or [`mirror_state20_into`]
+/// (20-plane). Any other length panics loudly — a corrupt tensor must never be
+/// half-mirrored into the training stream.
+#[inline]
+fn mirror_state_dyn_into(src: &[f32], dst: &mut [f32]) {
+    match src.len() {
+        TENSOR_LEN => mirror_state_into(src, dst),
+        TENSOR_LEN20 => mirror_state20_into(src, dst),
+        n => panic!("mirror: unsupported tensor len {n} (want {TENSOR_LEN} or {TENSOR_LEN20})"),
+    }
+}
 
 /// Left-right mirror of one training [`Sample`].
 ///
-/// * `state` — reflected by [`mirror_state_into`] (plane-aware column flip).
+/// * `state` — reflected by [`mirror_state_into`] / [`mirror_state20_into`]
+///   (plane-aware column flip, dispatched on the sample's plane count).
 /// * `policy` — permuted by [`mirror_action`]: `out[mirror_action(a)] = in[a]`,
 ///   which also reads as `out[a] = in[mirror_action(a)]` since `mirror_action` is
 ///   self-inverse.
@@ -45,8 +59,8 @@ use crate::{Rng, Sample, ACTION_COUNT, TENSOR_LEN};
 /// Self-inverse: `mirror_sample(&mirror_sample(&s))` is field-for-field equal to
 /// `s` (both the tensor mirror and the action permutation are involutions).
 pub fn mirror_sample(s: &Sample) -> Sample {
-    let mut state = [0.0f32; TENSOR_LEN];
-    mirror_state_into(&s.state, &mut state);
+    let mut state = vec![0.0f32; s.state.len()].into_boxed_slice();
+    mirror_state_dyn_into(&s.state, &mut state);
     let mut policy = [0.0f32; ACTION_COUNT];
     for a in 0..ACTION_COUNT {
         policy[mirror_action(a)] = s.policy[a];
@@ -142,7 +156,10 @@ impl ReplayBuffer {
         } else {
             mirror_prob.clamp(0.0, 1.0)
         };
-        let mut states = Vec::with_capacity(batch_size * TENSOR_LEN);
+        // Per-sample tensor stride is a run-level property (16 or 20 planes);
+        // size the flat batch from the buffered data itself.
+        let tensor_len = self.buf.front().map(|s| s.state.len()).unwrap_or(TENSOR_LEN);
+        let mut states = Vec::with_capacity(batch_size * tensor_len);
         let mut policies = Vec::with_capacity(batch_size * ACTION_COUNT);
         let mut values = Vec::with_capacity(batch_size);
         let mut players = Vec::with_capacity(batch_size);
@@ -161,12 +178,19 @@ impl ReplayBuffer {
                 ((rng.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)) < mp
             };
             if mirror {
-                let m = mirror_sample(s);
-                states.extend_from_slice(&m.state);
-                policies.extend_from_slice(&m.policy);
-                values.push(m.value);
-                players.push(m.player);
-                aux.extend_from_slice(&m.aux);
+                // Mirror STRAIGHT into the batch rows (no per-draw Sample
+                // allocation on the hot path — same bytes as mirror_sample).
+                let ss = states.len();
+                states.resize(ss + s.state.len(), 0.0);
+                mirror_state_dyn_into(&s.state, &mut states[ss..]);
+                let ps = policies.len();
+                policies.resize(ps + ACTION_COUNT, 0.0);
+                for a in 0..ACTION_COUNT {
+                    policies[ps + mirror_action(a)] = s.policy[a];
+                }
+                values.push(s.value);
+                players.push(s.player);
+                aux.extend_from_slice(&s.aux);
             } else {
                 states.extend_from_slice(&s.state);
                 policies.extend_from_slice(&s.policy);
@@ -188,15 +212,16 @@ impl ReplayBuffer {
 
 /// A flattened training minibatch, row-major and ready to wrap as tch tensors.
 ///
-/// Shapes (with `B == size`):
-/// * `states`   — `B * TENSOR_LEN` (each sample's CHW tensor, contiguous),
+/// Shapes (with `B == size`, `TL == planes * 81` — the run's tensor stride,
+/// 1296 for 16-plane or 1620 for 20-plane samples):
+/// * `states`   — `B * TL` (each sample's CHW tensor, contiguous),
 /// * `policies` — `B * ACTION_COUNT`,
 /// * `values`   — `B`,
 /// * `players`  — `B`.
 pub struct Batch {
     /// Number of samples in the batch.
     pub size: usize,
-    /// Flattened encoded states, `size * TENSOR_LEN` f32.
+    /// Flattened encoded states, `size * planes * 81` f32.
     pub states: Vec<f32>,
     /// Flattened policy targets, `size * ACTION_COUNT` f32.
     pub policies: Vec<f32>,
@@ -242,7 +267,7 @@ mod tests {
     /// A sample tagged with a distinct id in both `value` and `state[0]`, so FIFO
     /// eviction order can be verified.
     fn tagged(id: u8) -> Sample {
-        let mut state = [0.0f32; TENSOR_LEN];
+        let mut state = vec![0.0f32; TENSOR_LEN].into_boxed_slice();
         state[0] = id as f32;
         Sample {
             state,
@@ -470,6 +495,47 @@ mod tests {
             );
             assert_eq!(b1.values[k], sample.value);
             assert_eq!(b1.players[k], sample.player);
+        }
+    }
+
+    // --- 20-plane samples: batch stride + in-place mirror path ------------ //
+    #[test]
+    fn batch_handles_20p_samples_and_mirror() {
+        use crate::TENSOR_LEN20;
+        let mut rng = Rng::new(0x20B1);
+        let s = random_state(&mut rng, 22);
+        let mask = legal_mask(&s);
+        let n = mask.iter().filter(|&&b| b).count().max(1);
+        let pairs: Vec<(usize, f32)> = (0..ACTION_COUNT)
+            .filter(|&a| mask[a])
+            .map(|a| (a, 1.0 / n as f32))
+            .collect();
+        let sample = Sample::record_planes(&s, &pairs, 20);
+        assert_eq!(sample.planes(), 20);
+        let mirrored = mirror_sample(&sample);
+        // mirror_sample dispatches to the 20p mirror and stays an involution.
+        let twice = mirror_sample(&mirrored);
+        assert!(twice.state.iter().zip(sample.state.iter()).all(|(a, b)| a == b));
+
+        let mut b = ReplayBuffer::new(1);
+        b.push(sample.clone());
+        // Unmirrored draws: 20p stride, verbatim rows.
+        let b0 = b.sample_batch(2, 0.0, &mut rng);
+        assert_eq!(b0.states.len(), 2 * TENSOR_LEN20);
+        for k in 0..2 {
+            assert_eq!(&b0.states[k * TENSOR_LEN20..(k + 1) * TENSOR_LEN20], &sample.state[..]);
+        }
+        // Mirrored draws: the in-place batch mirror must equal mirror_sample.
+        let b1 = b.sample_batch(2, 1.0, &mut rng);
+        for k in 0..2 {
+            assert_eq!(
+                &b1.states[k * TENSOR_LEN20..(k + 1) * TENSOR_LEN20],
+                &mirrored.state[..]
+            );
+            assert_eq!(
+                &b1.policies[k * ACTION_COUNT..(k + 1) * ACTION_COUNT],
+                &mirrored.policy[..]
+            );
         }
     }
 }

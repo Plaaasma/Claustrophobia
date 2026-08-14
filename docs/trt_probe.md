@@ -1,6 +1,6 @@
 # TensorRT probe on the GB10 (Spark2) — gate result: **PASSED, 7x**
 
-*Probe run 2026-07-07 on Spark2 (user@trainer-host, NVIDIA GB10, sm_121, DGX OS,
+*Probe run 2026-07-07 on Spark2 (user@spark2, NVIDIA GB10, sm_121, DGX OS,
 torch 2.10.0+cu128). Net: prod3 champion `runs/farm/champion.pt` — 16 blocks x 192
 filters SE-ResNet + gpool bias, 16 input planes 9x9, 209-action conv policy head,
 value_hidden=384, 11,617,818 params. This is the go/no-go probe from

@@ -15,8 +15,10 @@
 //! ENGINES are built OUT of process (`runs/farm/build_trt_engine.sh`:
 //! champion.pt -> ONNX -> `.plan`, ~13 s, acceptance-gated by the `trt_accept`
 //! bin at N=8192 masked-argmax agreement vs tch fp32). This module only
-//! deserializes a pre-built plan; a plan that does not match the compiled
-//! PLANES/ACTION_COUNT is refused at load.
+//! deserializes a pre-built plan; the plane count (16 classic | 20 v20
+//! wall-saliency) is read PER-INSTANCE from the plan header and selects the
+//! matching encoder — any other plane count, board size, or action space is
+//! refused at load.
 //!
 //! GATING — the whole module is compiled ONLY when `nn-trt` is on, the target
 //! is Linux, AND build.rs actually found + linked TensorRT (the `trt_engine`
@@ -36,8 +38,9 @@ use std::ffi::CString;
 use std::os::raw::{c_char, c_float, c_int, c_void};
 use std::sync::Mutex;
 
+use crate::encode::{encode20_into, PLANES, PLANES20, PLANE_SIZE, PLANE_W};
 use crate::mcts::{BatchEvaluator, Evaluator};
-use crate::{encode_into, legal_mask_into, GameState, ACTION_COUNT, PLANES, TENSOR_LEN};
+use crate::{encode_into, legal_mask_into, GameState, ACTION_COUNT};
 
 /// One `(priors, value)` evaluation result (matches `nn::EvalResult`).
 type EvalResult = (Vec<(usize, f32)>, f32);
@@ -88,7 +91,8 @@ impl Drop for TrtHandle {
 /// cross-game server — same layout as `Sm121Evaluator`).
 struct Inner {
     handle: TrtHandle,
-    /// `b_max * TENSOR_LEN` f32 NCHW host staging the encoder writes into.
+    /// `b_max * planes * 81` f32 NCHW host staging the encoder writes into
+    /// (sized for THIS engine's plane count, read from the plan).
     input: Vec<f32>,
     /// `b_max * ACTION_COUNT` mask (1 == illegal).
     mask: Vec<u8>,
@@ -105,6 +109,11 @@ pub struct TrtEvaluator {
     inner: Mutex<Inner>,
     b_max: usize,
     plan_path: String,
+    /// Input plane count, READ FROM THE PLAN header at load (16 = classic
+    /// encoding, 20 = v20 wall-saliency). PER-INSTANCE — a process may serve a
+    /// 20p champion plan and a 16p anchor plan simultaneously; anything else is
+    /// refused at load.
+    planes: usize,
 }
 
 impl TrtEvaluator {
@@ -131,21 +140,27 @@ impl TrtEvaluator {
         }
         let handle = TrtHandle(raw);
 
-        // The plan's dims must match this build's encode/action space EXACTLY —
-        // a stale plan from an old net generation must be refused, not served.
+        // The plan's dims must be SERVABLE by this build — the plane count is
+        // read from the plan header (PER-INSTANCE: 16 = classic encoding, 20 =
+        // v20 wall-saliency, dispatching the matching encoder below); anything
+        // else, a non-9x9 board, or a different action space is a stale/foreign
+        // plan and must be refused, not served.
         let (mut planes, mut board, mut actions) = (0 as c_int, 0 as c_int, 0 as c_int);
         let ok = unsafe { quoridor_trt_dims(raw, &mut planes, &mut board, &mut actions) };
+        let planes = planes as usize;
         if ok != 1
-            || planes as usize != PLANES
-            || (board as usize) * (board as usize) * PLANES != TENSOR_LEN
+            || !(planes == PLANES || planes == PLANES20)
+            || board as usize != PLANE_W
             || actions as usize != ACTION_COUNT
         {
             return Err(format!(
-                "engine IO dims ({planes} planes, {board}x{board}, {actions} actions) do not \
-                 match this build ({PLANES} planes, {ACTION_COUNT} actions) — stale plan? \
-                 rebuild via runs/farm/build_trt_engine.sh"
+                "engine IO dims ({planes} planes, {board}x{board}, {actions} actions) not \
+                 servable by this build ({PLANES}|{PLANES20} planes, 9x9 board, \
+                 {ACTION_COUNT} actions) — stale plan? rebuild via \
+                 runs/farm/build_trt_engine.sh"
             ));
         }
+        let tensor_len = planes * PLANE_SIZE;
 
         eprintln!(
             "quoridor: TensorRT engine ready (plan={plan_path}, dev={dev}, b_max={b_max}, \
@@ -154,7 +169,7 @@ impl TrtEvaluator {
         Ok(TrtEvaluator {
             inner: Mutex::new(Inner {
                 handle,
-                input: vec![0.0; b_max * TENSOR_LEN],
+                input: vec![0.0; b_max * tensor_len],
                 mask: vec![0u8; b_max * ACTION_COUNT],
                 probs: vec![0.0; b_max * ACTION_COUNT],
                 value: vec![0.0; b_max],
@@ -162,6 +177,7 @@ impl TrtEvaluator {
             }),
             b_max,
             plan_path: plan_path.to_string(),
+            planes,
         })
     }
 
@@ -173,6 +189,11 @@ impl TrtEvaluator {
     /// The plan file this evaluator was loaded from.
     pub fn plan_path(&self) -> &str {
         &self.plan_path
+    }
+
+    /// The input plane count read from the plan header (16 or 20).
+    pub fn planes(&self) -> usize {
+        self.planes
     }
 
     /// Batched forward, allocating the result `Vec`. Identical numerics to
@@ -204,10 +225,17 @@ impl TrtEvaluator {
         let mut guard = self.inner.lock().expect("trt scratch poisoned");
         let inner = &mut *guard;
 
-        // ---- encode states + build the (1 == illegal) mask. ----
+        // ---- encode states + build the (1 == illegal) mask. Plane dispatch is
+        //      resolved ONCE per call from the per-instance plane count (read
+        //      from the plan at load), not per state. ----
+        let tensor_len = self.planes * PLANE_SIZE;
+        let encode_fn: fn(&GameState, &mut [f32]) = match self.planes {
+            PLANES20 => encode20_into,
+            _ => encode_into, // 16 — validated at load
+        };
         for (k, s) in states.iter().enumerate() {
-            let hrow = &mut inner.input[k * TENSOR_LEN..(k + 1) * TENSOR_LEN];
-            encode_into(s, hrow);
+            let hrow = &mut inner.input[k * tensor_len..(k + 1) * tensor_len];
+            encode_fn(s, hrow);
             legal_mask_into(s, &mut inner.legal);
             let mrow = &mut inner.mask[k * ACTION_COUNT..(k + 1) * ACTION_COUNT];
             let mut any_legal = false;

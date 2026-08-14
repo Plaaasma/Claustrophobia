@@ -49,7 +49,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use quoridor::mcts::{run_mcts_batched, BatchedConfig};
+use quoridor::mcts::BatchedConfig;
 use quoridor::nn::TchEvaluator;
 use quoridor::{generate_all_moves, index_to_move, reaches, GameState, Move, MoveBuf, GOAL};
 
@@ -61,6 +61,34 @@ use quoridor::{generate_all_moves, index_to_move, reaches, GameState, Move, Move
 /// File letter for column `c` (`0..8` -> `a..i`).
 fn file_char(c: usize) -> char {
     (b'a' + c as u8) as char
+}
+
+/// The checkpoint's input plane count (16 classic | 20 v20), probed by running
+/// the traced module on zeros at each candidate width. `QUORIDOR_PLANES` wins
+/// when set. Falls back to 16 on any load/probe failure — the evaluator load
+/// right after will surface the real error.
+fn detect_planes(checkpoint: &str) -> usize {
+    if env::var_os("QUORIDOR_PLANES").is_some() {
+        return quoridor::planes_from_env();
+    }
+    // load_on_device: a module traced on CUDA maps back to CUDA under a plain
+    // load, and CPU probe tensors then fail on DEVICE mismatch for BOTH plane
+    // counts — the exact silent-fallback that mis-served the first 20p deploy.
+    match tch::CModule::load_on_device(checkpoint, tch::Device::Cpu) {
+        Ok(m) => {
+            for &p in &[16usize, 20] {
+                let x =
+                    tch::Tensor::zeros([1, p as i64, 9, 9], (tch::Kind::Float, tch::Device::Cpu));
+                match m.forward_is(&[tch::IValue::Tensor(x)]) {
+                    Ok(_) => return p,
+                    Err(e) => eprintln!("planes probe {p}: {e}"),
+                }
+            }
+            eprintln!("planes probe: no candidate width ran clean — defaulting 16");
+        }
+        Err(e) => eprintln!("planes probe: load failed ({e}) — defaulting 16"),
+    }
+    16
 }
 
 /// `Some(side)` if a pawn has reached its goal row, else `None` (mirrors `eval::winner`).
@@ -390,10 +418,24 @@ fn state_json(game: &Game) -> String {
         None => "null".to_string(),
     };
 
+    // Full move history (our notation) for the UI's copyable game record.
+    // movesComplete=false after /api/set_state — the earlier moves of that
+    // game are unknown, so the list no longer reconstructs the position.
+    let mut moves_j = String::from("[");
+    for m in &game.moves {
+        if moves_j.len() > 1 {
+            moves_j.push(',');
+        }
+        moves_j.push_str(&json_str(m));
+    }
+    moves_j.push(']');
+
     format!(
         "{{\"pawns\":[[{},{}],[{},{}]],\"wallsLeft\":[{},{}],\
          \"hwalls\":{hwalls},\"vwalls\":{vwalls},\"side\":{},\
-         \"ply\":{},\"terminal\":{terminal},\"winner\":{winner_s},\"legal\":{legal},\"ponderSims\":{ps},\"gameGen\":{gen},\"lastEngine\":{last}}}",
+         \"ply\":{},\"terminal\":{terminal},\"winner\":{winner_s},\"legal\":{legal},\
+         \"moves\":{moves_j},\"movesComplete\":{mc},\
+         \"ponderSims\":{ps},\"gameGen\":{gen},\"lastEngine\":{last}}}",
         s.pawn[0] / 9,
         s.pawn[0] % 9,
         s.pawn[1] / 9,
@@ -402,6 +444,7 @@ fn state_json(game: &Game) -> String {
         s.walls_left[1],
         s.side,
         game.ply,
+        mc = game.mining_ok,
         ps = game.ponder_sims,
         gen = game.gen,
     )
@@ -461,6 +504,17 @@ fn progress_cell() -> &'static Mutex<EngineProgress> {
 // ---------------------------------------------------------------------------
 struct PonderSlot {
     model_gen: u64,
+    /// GAME generation the tree was built in. A ponder tree belongs to ONE
+    /// game: `/api/new` and `/api/set_state` both bump `Game::gen`, so a stale
+    /// tree can never be harvested by a later game. Without this, a scripted
+    /// client that replays the SAME opening every game (the ka ladder, the
+    /// barricade bridge) lands on a position the previous game's ponder root
+    /// matches exactly, and the "fixed sims" first move silently inherits a
+    /// WALL-CLOCK-dependent number of simulations. Measured 2026-08-11 on an
+    /// audit webserve: a 512-sim first move inherited 2592 / 7712 / 10784 /
+    /// 24096 sims after 2 / 6 / 10 / 20 s of prior ponder, and the move
+    /// flipped between `a3h` and `h3h` purely as a function of that delay.
+    game_gen: u64,
     result: quoridor::mcts::SearchResult,
     root_state: GameState,
 }
@@ -597,9 +651,28 @@ fn engine_advance(
     // the solved game's), or when the mover is also wall-less (fully determined
     // either way). A lost/drawn race with walls in hand falls through to search
     // (the walls may rescue it). Value shown is the PROVEN verdict.
+    //
+    // COEXISTENCE (sprint item A.4): at `walls_left == [0,0]` the memoized
+    // ORACLE supersedes `race_solve` — same game, but it distinguishes DRAW
+    // from LOSS (which `race_solve` collapses into `mover_wins == false`, so
+    // this branch reported a flat `-1.0` for a HELD DRAW). Opt-in via
+    // `QUORIDOR_ORACLE=1` so the default served engine is byte-identical.
+    // `race_solve` keeps the `opp == 0, me > 0` stratum, which the oracle's
+    // domain excludes; do not delete it.
     {
         let s = &game.state;
         let me = s.side as usize;
+        if quoridor::solve::oracle_enabled() {
+            if let Some((mv, ex)) = quoridor::solve::solve_endgame_move_tl(s) {
+                game.last_engine = Some(EngineInfo {
+                    notation: move_to_notation(mv),
+                    value: ex.value() as f64,
+                    top: vec![(move_to_notation(mv), 1.0, 0)],
+                });
+                game.apply_move(mv, true);
+                return Ok(());
+            }
+        }
         if s.walls_left[1 - me] == 0 {
             if let Some((mv, win)) = quoridor::race_solve(s) {
                 if win || s.walls_left[me] == 0 {
@@ -659,7 +732,14 @@ fn engine_advance(
             c
         }
     } else {
-        BatchedConfig::sequential()
+        let mut c = BatchedConfig::sequential();
+        // Certified-endgame leaf hook (solve.rs) needs the solver flag; enable
+        // it in the sequential low-sims path ONLY when the env knobs are on so
+        // the default path stays byte-identical to the legacy behavior.
+        if quoridor::solve::oracle_enabled() || quoridor::solve::solve_kmax() > 0 {
+            c.solver = true;
+        }
+        c
     };
     // FPU: match the production search (selfplay.fpu_reduction = 0.2). The
     // BatchedConfig default (NaN = legacy Q=0 for unvisited children) is
@@ -694,7 +774,7 @@ fn engine_advance(
         }
         let mut slot = ponder_slot().lock().unwrap();
         if let Some(p) = slot.take() {
-            if p.model_gen == model_gen {
+            if p.model_gen == model_gen && p.game_gen == game.gen {
                 if same_position(&p.root_state, &game.state) {
                     if let Some(st) = p.result.extract_root() {
                         inherited = st.root_visits();
@@ -805,6 +885,14 @@ fn engine_advance(
     // resistance).
     let mut ranked: Vec<(usize, u32)> = res.visit_counts.clone();
     ranked.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    // assemble_result's best_action carries the prior tie-break among
+    // equal-visit moves; a plain visit sort re-breaks those ties by list
+    // order (ascending action index — pawns before walls). Put best_action
+    // at the front so the veto only overrides it when it is proven lost.
+    if let Some(pos) = ranked.iter().position(|&(a, _)| a == res.best_action) {
+        let ba = ranked.remove(pos);
+        ranked.insert(0, ba);
+    }
     let mut action = res.best_action;
     for (i, &(cand, n)) in ranked.iter().take(5).enumerate() {
         if n == 0 && i > 0 {
@@ -1252,6 +1340,11 @@ fn handle_client(stream: TcpStream, app: Arc<Mutex<AppState>>) -> io::Result<()>
         // ---- new game (reset the single game) ----
         ("POST", "/api/new") => {
             ponder_stop().store(true, std::sync::atomic::Ordering::SeqCst);
+            // Drop any deposited tree eagerly (frees a 400k-node tree; the
+            // gen check in the harvest is what makes this SOUND — a ponder
+            // thread still winding down will re-deposit with the OLD game_gen
+            // and be rejected there).
+            *ponder_slot().lock().unwrap() = None;
             // (gen bump happens below where the game is reset)
             let mut app = app.lock().unwrap();
             let gen = app.game.gen + 1;
@@ -1411,7 +1504,7 @@ fn handle_client(stream: TcpStream, app: Arc<Mutex<AppState>>) -> io::Result<()>
         // ---- PONDER: background search on the current (opponent-to-move)
         //      position; harvested by the next engine_move on a matching child.
         ("POST", "/api/ponder") => {
-            let (state, ev, model_gen, batch_l, cpuct) = {
+            let (state, ev, model_gen, game_gen, batch_l, cpuct) = {
                 let app = app.lock().unwrap();
                 if app.game.state.is_terminal() {
                     json_err(&stream, "409 Conflict", "game already over");
@@ -1421,7 +1514,7 @@ fn handle_client(stream: TcpStream, app: Arc<Mutex<AppState>>) -> io::Result<()>
                     Some(e) => e.clone(),
                     None => app.ev_cpu.clone(),
                 };
-                (app.game.state, ev, app.model_gen, app.batch_l, app.cpuct)
+                (app.game.state, ev, app.model_gen, app.game.gen, app.batch_l, app.cpuct)
             };
             // Restart semantics: signal any active ponder to wind down, wait
             // briefly for it to deposit, then start fresh on this position.
@@ -1474,6 +1567,7 @@ fn handle_client(stream: TcpStream, app: Arc<Mutex<AppState>>) -> io::Result<()>
                 if let Some(r) = last {
                     *ponder_slot().lock().unwrap() = Some(PonderSlot {
                         model_gen,
+                        game_gen,
                         result: r,
                         root_state: state,
                     });
@@ -1591,6 +1685,16 @@ fn env_f64(key: &str, default: f64) -> f64 {
 
 fn main() {
     let checkpoint = env_str("QUORIDOR_CHECKPOINT", "webapp/champion.pt");
+    // PLANES AUTO-DETECT: the deploy pipeline can swap a 20-plane champion in
+    // where a 16-plane one lived (first observed Aug 11: prod11's first
+    // promotion crash-looped 9171 — the net wanted 20 channels, the env
+    // default fed it 16). Probe the traced module with zeros at each plane
+    // count and serve whatever the checkpoint actually is. An explicit
+    // QUORIDOR_PLANES still wins (set_var here feeds every evaluator
+    // construction, including /api/reload_model's).
+    let planes = detect_planes(&checkpoint);
+    env::set_var("QUORIDOR_PLANES", planes.to_string());
+    println!("serving planes = {planes} (checkpoint {checkpoint})");
     let sims = (env_u64("QUORIDOR_NSIMS", 400) as u32).max(1);
     let cpuct = env_f64("QUORIDOR_CPUCT", 1.5);
     let move_cap = (env_u64("QUORIDOR_MOVECAP", 400) as u32).max(1);

@@ -64,6 +64,7 @@ use std::path::Path;
 use tch::nn::{self, OptimizerConfig, Optimizer, VarStore};
 use tch::{Device, IValue, Kind, Reduction, TchError, Tensor, TrainableCModule};
 
+use crate::encode::PLANE_SIZE;
 use crate::replay::{Batch, ReplayBuffer};
 use crate::{Rng, ACTION_COUNT, PLANES};
 
@@ -178,6 +179,13 @@ pub struct TrainConfig {
     pub schedule: LrSchedule,
     /// Device the module + tensors live on (CPU locally; CUDA on the farm).
     pub device: Device,
+    /// Input plane count of the net being trained (16 classic | 20 v20
+    /// wall-saliency) — a RUN-LEVEL property, read once from
+    /// `planes_from_env()` at loop init and threaded here (never re-read from
+    /// the env in the train loop). Every batch's state stride is asserted
+    /// against it before the reshape, so 16p data feeding a 20p net fails with
+    /// a named error instead of a libtorch shape panic.
+    pub planes: usize,
 }
 
 impl Default for TrainConfig {
@@ -193,6 +201,7 @@ impl Default for TrainConfig {
             optimizer: OptKind::Adam,
             schedule: LrSchedule::Constant,
             device: Device::Cpu,
+            planes: PLANES,
         }
     }
 }
@@ -542,12 +551,24 @@ impl Trainer {
 
     // ---- internals --------------------------------------------------------- //
 
-    /// Build `(states (B,7,9,9), policy (B,140), value (B,1))` tensors from a flat
-    /// [`Batch`] on `cfg.device`. Built on CPU from the row-major `Vec`s, then moved.
+    /// Build `(states (B,planes,9,9), policy (B,140), value (B,1))` tensors from a
+    /// flat [`Batch`] on `cfg.device`. Built on CPU from the row-major `Vec`s, then
+    /// moved. The batch's state stride must match `cfg.planes` (asserted with a
+    /// named error — this is the 16p-data-into-20p-net deploy blocker's guard).
     fn batch_tensors(&self, batch: &Batch) -> (Tensor, Tensor, Tensor) {
         let b = batch.size as i64;
+        let planes = self.cfg.planes;
+        assert_eq!(
+            batch.states.len(),
+            batch.size * planes * PLANE_SIZE,
+            "batch state stride mismatch: {} f32 for {} samples is not planes={} x 81 — \
+             replay/ingest data planes do not match TrainConfig.planes (QUORIDOR_PLANES)",
+            batch.states.len(),
+            batch.size,
+            planes
+        );
         let states = Tensor::from_slice(batch.states.as_slice())
-            .reshape([b, PLANES as i64, 9, 9])
+            .reshape([b, planes as i64, 9, 9])
             .to_kind(Kind::Float)
             .to_device(self.cfg.device);
         let policy = Tensor::from_slice(batch.policies.as_slice())
@@ -925,7 +946,7 @@ mod tests {
             policy[a] = 1.0;
             let value = (rng.below(1801) as f32 / 1000.0) - 0.9;
             buf.push(Sample {
-                state,
+                state: state.into(),
                 policy,
                 player: s.side,
                 value,

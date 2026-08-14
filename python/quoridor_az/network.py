@@ -84,6 +84,18 @@ class NetConfig:
     # more effective depth per parameter/FLOP than plain blocks.
     nbt: bool = False
 
+    # --- Attention trunk (Lc0 BT-style) ---------------------------------------
+    # `attn_blocks` pre-LN transformer encoder blocks appended AFTER the conv
+    # tower, operating on the 81 board cells as tokens (flatten 9x9 -> 81 x C,
+    # + learned absolute positional embedding, MHA + MLP, reshape back to
+    # (B, C, 9, 9) for the unchanged conv heads). blocks=0 + attn_blocks=N is a
+    # pure transformer trunk (the 3x3 stem doubles as the patch embed); both
+    # towers together is the hybrid. Wall/path connectivity is long-range —
+    # attention is the strong version of the global signal gpool injects.
+    attn_blocks: int = 0
+    attn_heads: int = 8
+    attn_mlp_ratio: int = 4
+
     # --- Squeeze-excitation -------------------------------------------------
     se_enabled: bool = True            # insert an SEBlock on each residual branch
     se_ratio: int = 4                  # squeeze divisor: sq = max(1, filters // se_ratio)
@@ -116,6 +128,13 @@ class NetConfig:
             raise ValueError(f"blocks must be >= 0, got {self.blocks}")
         if self.se_ratio < 1:
             raise ValueError(f"se_ratio must be >= 1, got {self.se_ratio}")
+        if self.attn_blocks < 0:
+            raise ValueError(f"attn_blocks must be >= 0, got {self.attn_blocks}")
+        if self.attn_blocks > 0 and self.filters % self.attn_heads != 0:
+            raise ValueError(
+                f"filters ({self.filters}) must be divisible by attn_heads "
+                f"({self.attn_heads})"
+            )
         if self.policy_channels <= 0:
             raise ValueError(
                 f"policy_channels must be > 0, got {self.policy_channels}"
@@ -298,6 +317,46 @@ class NestedBottleneckBlock(nn.Module):
         return F.relu(out + identity)
 
 
+class AttentionBlock(nn.Module):
+    """Pre-LN transformer encoder block over the 81 board-cell tokens.
+
+    ``x = x + MHA(LN(x)); x = x + MLP(LN(x))`` on ``(B, 81, C)``. Identity-start
+    (zero-init MHA out_proj and MLP output Linear) matches the conv tower's
+    zero-gamma convention so a fresh hybrid stacks as an exact identity.
+    Traceable: nn.MultiheadAttention(batch_first=True) + LayerNorm only.
+    """
+
+    def __init__(self, cfg: NetConfig) -> None:
+        super().__init__()
+        c = cfg.filters
+        self.n_heads = cfg.attn_heads
+        self.head_dim = c // cfg.attn_heads
+        self.scale = self.head_dim ** -0.5
+        self.ln1 = nn.LayerNorm(c)
+        # Explicit QKV attention (NOT nn.MultiheadAttention: its fast-path
+        # dispatch flips between trace invocations and fails the trace sanity
+        # check; plain matmuls are deterministic and TRT-friendly at 81 tokens).
+        self.qkv = nn.Linear(c, 3 * c)
+        self.proj = nn.Linear(c, c)
+        self.ln2 = nn.LayerNorm(c)
+        h = c * cfg.attn_mlp_ratio
+        self.mlp_fc1 = nn.Linear(c, h)
+        self.mlp_fc2 = nn.Linear(h, c)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, n, c = x.shape
+        a = self.ln1(x)
+        qkv = self.qkv(a).reshape(b, n, 3, self.n_heads, self.head_dim)
+        qkv = qkv.permute(2, 0, 3, 1, 4)               # (3, B, H, 81, hd)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        att = torch.softmax((q @ k.transpose(-2, -1)) * self.scale, dim=-1)
+        a = (att @ v).transpose(1, 2).reshape(b, n, c)  # (B, 81, C)
+        x = x + self.proj(a)
+        m = self.ln2(x)
+        m = self.mlp_fc2(F.gelu(self.mlp_fc1(m)))
+        return x + m
+
+
 class AuxHead(nn.Module):
     """Auxiliary regression head: ``Conv1x1(filters->2) -> BN -> ReLU ->
     flatten -> Linear(162->2)``; output ``(B, 2)`` = [moves-left in [0,1] via
@@ -429,6 +488,25 @@ class QuoridorNet(nn.Module):
             self.tower = nn.ModuleList(
                 ResidualBlock(cfg, gp(i)) for i in range(cfg.blocks)
             )
+        # Attention tower (Lc0 BT-style) after the conv tower; the learned
+        # absolute positional embedding is appropriate here — the board is a
+        # fixed 81-cell geometry, added ONCE at the conv->token transition.
+        if cfg.attn_blocks > 0:
+            self.pos_emb = nn.Parameter(
+                torch.zeros(1, cfg.plane_cells, cfg.filters)
+            )
+            self.attn_tower = nn.ModuleList(
+                AttentionBlock(cfg) for _ in range(cfg.attn_blocks)
+            )
+            # heads count is not recoverable from parameter shapes (in_proj is
+            # 3C x C regardless) — persist it so config_from_state_dict works.
+            self.register_buffer(
+                "attn_meta",
+                torch.tensor([cfg.attn_heads, cfg.attn_mlp_ratio]),
+            )
+        else:
+            self.pos_emb = None
+            self.attn_tower = None
         self.policy_head = PolicyHead(cfg)
         self.value_head = ValueHead(cfg)
         self.aux_head = AuxHead(cfg)
@@ -471,6 +549,15 @@ class QuoridorNet(nn.Module):
                 nn.init.zeros_(block.se.fc2.weight)
                 nn.init.zeros_(block.se.fc2.bias)
 
+        # Attention identity-start: zero MHA out_proj + MLP output so each
+        # block contributes nothing at init (mirrors the conv zero-gamma start).
+        if self.attn_tower is not None:
+            for blk in self.attn_tower:
+                nn.init.zeros_(blk.proj.weight)
+                nn.init.zeros_(blk.proj.bias)
+                nn.init.zeros_(blk.mlp_fc2.weight)
+                nn.init.zeros_(blk.mlp_fc2.bias)
+
         # Neutral value at init: zero the final value Linear weight so the net
         # outputs value ~= tanh(0) = 0 for any input (friendly to early MCTS).
         nn.init.zeros_(self.value_head.fc2.weight)
@@ -504,6 +591,13 @@ class QuoridorNet(nn.Module):
         x = self.stem(x)
         for block in self.tower:
             x = block(x)
+        if self.attn_tower is not None:
+            b, c, h, w = x.shape
+            t = x.flatten(2).transpose(1, 2)          # (B, 81, C)
+            t = t + self.pos_emb
+            for blk in self.attn_tower:
+                t = blk(t)
+            x = t.transpose(1, 2).reshape(b, c, h, w)  # back to (B, C, 9, 9)
         policy_logits = self.policy_head(x)
         value = self.value_head(x)
         aux = self.aux_head(x)
@@ -535,6 +629,10 @@ def config_from_env() -> NetConfig:
         value_hidden=int(os.environ.get("QUORIDOR_VALUE_HIDDEN", d.value_hidden)),
         gpool_every=int(os.environ.get("QUORIDOR_GPOOL_EVERY", d.gpool_every)),
         nbt=os.environ.get("QUORIDOR_NBT", "1" if d.nbt else "0") == "1",
+        attn_blocks=int(os.environ.get("QUORIDOR_ATTN_BLOCKS", d.attn_blocks)),
+        attn_heads=int(os.environ.get("QUORIDOR_ATTN_HEADS", d.attn_heads)),
+        attn_mlp_ratio=int(os.environ.get("QUORIDOR_ATTN_MLP_RATIO", d.attn_mlp_ratio)),
+        in_planes=int(os.environ.get("QUORIDOR_PLANES", d.in_planes)),
     )
 
 
@@ -547,6 +645,7 @@ def config_from_state_dict(sd) -> NetConfig:
     head widths from their conv/fc shapes.
     """
     filters = sd["stem.conv.weight"].shape[0]
+    in_planes = sd["stem.conv.weight"].shape[1]  # 16 classic / 20 v20 wall-saliency
     blocks = len({k.split(".")[1] for k in sd if k.startswith("tower.")})
     policy_channels = sd["policy_head.conv.weight"].shape[0]
     value_channels = sd["value_head.conv.weight"].shape[0]
@@ -556,10 +655,19 @@ def config_from_state_dict(sd) -> NetConfig:
         {int(k.split(".")[1]) for k in sd if ".gpool." in k and k.startswith("tower.")}
     )
     gpool_every = (gpool_blocks[0] + 1) if gpool_blocks else 0
+    attn_blocks = len(
+        {k.split(".")[1] for k in sd if k.startswith("attn_tower.")}
+    )
+    if attn_blocks and "attn_meta" in sd:
+        attn_heads, attn_mlp_ratio = (int(v) for v in sd["attn_meta"])
+    else:
+        attn_heads, attn_mlp_ratio = 8, 4
     return NetConfig(
         filters=int(filters), blocks=int(blocks),
         policy_channels=int(policy_channels), value_channels=int(value_channels),
         value_hidden=int(value_hidden), gpool_every=int(gpool_every), nbt=nbt,
+        attn_blocks=attn_blocks, attn_heads=attn_heads,
+        attn_mlp_ratio=attn_mlp_ratio, in_planes=int(in_planes),
     )
 
 

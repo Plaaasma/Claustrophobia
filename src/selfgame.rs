@@ -51,8 +51,10 @@ pub struct GameConfig {
     /// through the batched search at `BatchedConfig::sequential()` (bit-identical
     /// search semantics) so reuse works at any `batch_l`.
     pub tree_reuse: bool,
-    /// When BOTH players are out of walls, bypass search and play the provably
-    /// near-optimal racing move ([`race_move`]); the recorded sample gets a
+    /// Once the mover's OPPONENT is out of walls, bypass search and play the
+    /// EXACT race move ([`race_policy_move`] → [`race_solve`], a full retrograde
+    /// solve of the frozen pawn game — **not** the greedy [`race_move`], which
+    /// has no production caller); the recorded sample gets a
     /// ONE-HOT policy on that move (perfect racing supervision, no search cost).
     /// `false` (default) = search every ply, byte-identical to the pre-shortcut
     /// data path.
@@ -107,6 +109,14 @@ pub struct GameConfig {
     /// target ([`crate::mcts::SearchResult::policy_pruned`]). `0.0` (default)
     /// = off, byte-identical legacy. KataGo uses `k = 2`.
     pub forced_k: f32,
+    /// Plane count of RECORDED sample tensors (16 classic | 20 v20
+    /// wall-saliency) — a RUN-LEVEL property, read once from
+    /// `planes_from_env()` at generator init (orchestrator / `gen_selfplay`)
+    /// and threaded here so the hot loop never touches the env. Default 16 =
+    /// byte-identical legacy shards. This is independent of the EVALUATOR's
+    /// per-instance plane handling (`nn*.rs`): the search net and the recorded
+    /// data normally agree, but nothing couples them here.
+    pub record_planes: usize,
 }
 
 impl Default for GameConfig {
@@ -127,23 +137,153 @@ impl Default for GameConfig {
             opening_random_plies: 0,
             opening_book: None,
             opening_book_prob: 0.0,
+            record_planes: crate::PLANES,
         }
     }
+}
+
+impl GameConfig {
+    /// The effective [`crate::LabelConvention`] games under this config are
+    /// labelled with — the shard-manifest stamp (data_audit S3). Everything
+    /// comes from the RESOLVED config (a parameter, not a write-time env
+    /// read); the four exceptions are process-wide by construction: the
+    /// exact-labels gate (`QUORIDOR_EXACT_LABELS`, the same OnceCell the
+    /// sampler itself consults), the completed-Q target gate
+    /// (`QUORIDOR_GUMBEL_TARGETS`, the same OnceLock [`gumbel_targets_m`] the
+    /// self-play loop consults), the graph-driver gate
+    /// (`QUORIDOR_MCGS_DRIVER`, the same OnceLock [`mcgs_driver_armed`] the
+    /// worker dispatch consults) and the binary sha (compile-time, build.rs).
+    pub fn label_convention(&self) -> crate::LabelConvention {
+        crate::LabelConvention {
+            gamma: self.value_discount,
+            q_mix: self.q_mix,
+            forced_k: self.forced_k,
+            exact_labels: crate::solve::exact_labels_enabled(),
+            planes: self.record_planes,
+            n_sims: self.params.n_sims,
+            resign_threshold: self.params.resign.threshold,
+            playout_fraction: self.params.resign.playout_fraction,
+            // Policy-target provenance: both Gumbel regimes (the explicit
+            // `gumbel_m` config and the env-armed target-only mode) record
+            // the completed-Q improved policy, everything else records the
+            // visit-count distribution.
+            policy_target: if self.gumbel_m > 0 || gumbel_targets_m() > 0 {
+                "completed_q".to_string()
+            } else {
+                "visits".to_string()
+            },
+            // Search-driver provenance: the graph driver replaces the tree
+            // search process-wide when armed (`QUORIDOR_MCGS_DRIVER`, the
+            // same OnceLock the parallel worker dispatch consults).
+            search_driver: if mcgs_driver_armed() { "mcgs" } else { "tree" }.to_string(),
+            git_sha: env!("QUORIDOR_BUILD_SHA").to_string(),
+        }
+    }
+}
+
+/// `QUORIDOR_GUMBEL_TARGETS` arms COMPLETED-Q POLICY TARGETS (env-gated,
+/// drastic-frontier #2) for the batched self-play loop
+/// ([`play_self_play_game_batched`]): every recorded full move searches with
+/// [`crate::mcts::run_gumbel_root`] and records its completed-Q improved
+/// policy as the training target instead of the visit-count distribution,
+/// while move SELECTION keeps the classic exploration semantics (sampled from
+/// that improved policy at the schedule's tau via
+/// [`crate::selfplay::sample_policy_by_temperature`]; the halving winner once
+/// tau hits the argmax floor — no rng draw, mirroring the visit sampler).
+///
+/// Value: `1` arms the paper-default `m = 16` root candidates; `m >= 2` arms
+/// exactly that candidate count; anything else (unset, `0`, garbage) = OFF.
+/// An explicit `cfg.gumbel_m > 0` (the full Gumbel-move regime,
+/// `QUORIDOR_GUMBEL_M`) takes precedence over this switch. Read once per
+/// process (same [`std::sync::OnceLock`] style as the mcts root-FPU gate);
+/// default OFF — byte-identical legacy behavior, zero extra rng draws.
+pub fn gumbel_targets_m() -> usize {
+    #[cfg(test)]
+    if let Some(m) = GUMBEL_TARGETS_TEST_OVERRIDE.with(|c| c.get()) {
+        return m;
+    }
+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        parse_gumbel_targets(std::env::var("QUORIDOR_GUMBEL_TARGETS").ok().as_deref())
+    })
+}
+
+/// Pure value mapping behind [`gumbel_targets_m`] (split out so the parse is
+/// unit-testable without touching process env): `"1"` → 16 (paper-default
+/// candidate count), `"m"` with `m >= 2` → `m`, everything else → 0 (off).
+fn parse_gumbel_targets(raw: Option<&str>) -> usize {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(1) => 16,
+        Some(m) if m >= 2 => m,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only PER-THREAD override for [`gumbel_targets_m`] (`None` = read
+    /// the env exactly as in production). Thread-local by design: libtest
+    /// runs tests on sibling threads of one process, so an armed test can
+    /// never leak into the default-off suites (and the process-wide OnceLock
+    /// env read stays untouched, preserving its read-once contract).
+    static GUMBEL_TARGETS_TEST_OVERRIDE: std::cell::Cell<Option<usize>> =
+        std::cell::Cell::new(None);
+}
+
+/// `QUORIDOR_MCGS_DRIVER=1` arms the MONTE-CARLO GRAPH self-play driver on
+/// the production generator path: [`crate::parallel::run_parallel_selfplay`]'s
+/// per-game worker (the seam both `gen_selfplay` write modes and the
+/// orchestrator's self-play phase run through) dispatches
+/// [`play_self_play_game_mcgs`] instead of the tree drivers. BOTH tree
+/// branches are replaced ([`play_self_play_game_batched`] at `batch_l > 1`
+/// and the single-leaf [`play_self_play_game`] at `batch_l == 1`, via the
+/// graph config's VL-gated-off `batch_l = 1` form), so an armed run can never
+/// silently mix tree games under an `"mcgs"` stamp. Anything but exactly
+/// `"1"` = OFF.
+///
+/// Read once per process (same [`std::sync::OnceLock`] style as the mcts
+/// root-FPU gate); default OFF — byte-identical legacy behavior, the tree
+/// dispatch untouched. Provenance: [`GameConfig::label_convention`] stamps
+/// `search_driver = "mcgs"` when armed (`"tree"` otherwise). Incompatible
+/// with both Gumbel regimes: the worker dispatch asserts `gumbel_m == 0` and
+/// [`gumbel_targets_m`] `== 0` at setup — the fail-early mirror of the
+/// driver's own asserts (die before the first game, not mid-shard).
+pub fn mcgs_driver_armed() -> bool {
+    #[cfg(test)]
+    if let Some(v) = MCGS_DRIVER_TEST_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARMED.get_or_init(|| {
+        std::env::var("QUORIDOR_MCGS_DRIVER").map_or(false, |v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only PER-THREAD override for [`mcgs_driver_armed`] (`None` = read
+    /// the env exactly as in production). Same design as
+    /// [`GUMBEL_TARGETS_TEST_OVERRIDE`]: thread-local so an armed test can
+    /// never leak into the default-off suites. `pub(crate)` because the
+    /// dispatch smoke test lives next to the seam in `parallel.rs`.
+    pub(crate) static MCGS_DRIVER_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        std::cell::Cell::new(None);
 }
 
 /// Loaded opening book: `(line, cumulative_weight)` pairs, weights sqrt(count)
 /// cumulative for one-draw sampling. Arc: GameConfig clones per worker.
 pub type OpeningBook = std::sync::Arc<Vec<(Vec<String>, f32)>>;
 
-/// Load a `{"moves":[...],"count":N}` JSONL opening book (the output of
-/// python/wallz_to_openings.py). House parser — same fixed shape rules as the
-/// loss-mining reader. Weights are sqrt(count): the 63%-dominant main line
-/// stays common but stops drowning the named-opening deviations.
-pub fn load_opening_book(path: &str) -> std::io::Result<OpeningBook> {
+/// Load a `{"moves":[...],"count":N}` JSONL opening book as `(line, RAW count)`
+/// pairs, in file order. House parser — same fixed shape rules as the
+/// loss-mining reader. This is the single book parser: [`load_opening_book`]
+/// (sqrt-count cumulative weights for one-draw sampling) and the human-book
+/// gate stratum ([`human_gate_starts`], raw count weighting) both build on it,
+/// so the two consumers can never drift on notation/shape parsing.
+pub fn load_opening_book_lines(path: &str) -> std::io::Result<Vec<(Vec<String>, f32)>> {
     use std::io::BufRead;
     let f = std::fs::File::open(path)?;
     let mut lines: Vec<(Vec<String>, f32)> = Vec::new();
-    let mut cum = 0.0f32;
     for l in std::io::BufReader::new(f).lines() {
         let l = l?;
         let Some(ms) = l.find("\"moves\"") else { continue };
@@ -161,6 +301,20 @@ pub fn load_opening_book(path: &str) -> std::io::Result<OpeningBook> {
             .find("\"count\"")
             .and_then(|ci| l[ci + 7..].chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<f32>().ok())
             .unwrap_or(1.0);
+        lines.push((moves, count));
+    }
+    Ok(lines)
+}
+
+/// Load a `{"moves":[...],"count":N}` JSONL opening book (the output of
+/// python/wallz_to_openings.py) for SELF-PLAY seeding. Weights are sqrt(count):
+/// the 63%-dominant main line stays common but stops drowning the
+/// named-opening deviations. Parsing is [`load_opening_book_lines`].
+pub fn load_opening_book(path: &str) -> std::io::Result<OpeningBook> {
+    let raw = load_opening_book_lines(path)?;
+    let mut lines: Vec<(Vec<String>, f32)> = Vec::with_capacity(raw.len());
+    let mut cum = 0.0f32;
+    for (moves, count) in raw {
         cum += count.sqrt();
         lines.push((moves, cum));
     }
@@ -254,6 +408,118 @@ pub fn opening_starts(book: &OpeningBook) -> Vec<GameState> {
     starts
 }
 
+// ---------------------------------------------------------------------------
+// HUMAN-BOOK GATE STRATUM (gen4 recipe, phase 1) — promotion evidence must
+// include performance on the top human-book starts. The internal gate + anchor
+// pool sample the combined book UNIFORMLY over deduped starts; the external
+// cert weights lines by HUMAN play frequency — and the two disagreed in
+// production (promo-1/2/4 certified 93.4% / 50.0% / 50.3% count-weighted on
+// the top-20 human lines while all three cleared the same internal gate;
+// runs/farm/twosims_attack_aug10.md). These helpers are the std-only,
+// unit-testable half; the orchestrator's env-gated rung wires them to the
+// eval-match machinery.
+// ---------------------------------------------------------------------------
+
+/// Configuration for the human-book gate stratum, parsed from the environment
+/// by the orchestrator. `None` = stratum DISABLED (the default): the gate is
+/// byte-identical to the pre-stratum gate.
+///
+///   QUORIDOR_GATE_HUMAN_BOOK   path to the human book (arming switch)
+///   QUORIDOR_GATE_HUMAN_FLOOR  count-weighted score floor (default 0.45)
+///   QUORIDOR_GATE_HUMAN_TOP    top-N lines by count played (default 20 —
+///                              85.3% of human mass per the Aug-10 forensics)
+#[derive(Clone, Debug, PartialEq)]
+pub struct HumanGateSpec {
+    pub book_path: String,
+    pub floor: f64,
+    pub top_n: usize,
+}
+
+impl HumanGateSpec {
+    /// Pure core of [`HumanGateSpec::from_env`] — `get` is the env lookup, so
+    /// tests can pin the parsing without touching process globals.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let book_path = get("QUORIDOR_GATE_HUMAN_BOOK").filter(|p| !p.trim().is_empty())?;
+        let floor = get("QUORIDOR_GATE_HUMAN_FLOOR")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
+            .unwrap_or(0.45);
+        let top_n = get("QUORIDOR_GATE_HUMAN_TOP")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(20);
+        Some(HumanGateSpec { book_path, floor, top_n })
+    }
+
+    /// Read the stratum config from the environment; `None` (the default,
+    /// `QUORIDOR_GATE_HUMAN_BOOK` unset/empty) disables the stratum entirely.
+    pub fn from_env() -> Option<Self> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+}
+
+/// Build the human-book rung's start set: the top-`top_n` lines by RAW count
+/// (stable order — file order breaks count ties), each replayed to a start
+/// position, keeping `(start, count)` so the rung can score count-weighted
+/// like the external cert (`ka/ladder.py --book-mode exhaustive`). Lines that
+/// do not replay cleanly (partial apply, terminal) are dropped;
+/// transpositions of one position are merged with their counts SUMMED, so no
+/// human mass is silently lost to the dedup.
+pub fn human_gate_starts(lines: &[(Vec<String>, f32)], top_n: usize) -> Vec<(GameState, f64)> {
+    let key = |s: &GameState| (s.hblock, s.vblock, s.pawn, s.walls_left, s.wall_h, s.wall_v, s.side);
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    // Stable sort: equal counts keep file order, so the pick is deterministic.
+    order.sort_by(|&a, &b| {
+        lines[b].1.partial_cmp(&lines[a].1).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut starts: Vec<(GameState, f64)> = Vec::new();
+    for &i in order.iter().take(top_n) {
+        let (line, count) = &lines[i];
+        let mut s = GameState::start();
+        let applied = apply_opening_line(&mut s, line);
+        if applied as usize != line.len() || applied == 0 || s.is_terminal() {
+            continue;
+        }
+        match starts.iter_mut().find(|(t, _)| key(t) == key(&s)) {
+            Some((_, c)) => *c += *count as f64,
+            None => starts.push((s, *count as f64)),
+        }
+    }
+    starts
+}
+
+/// Count-weighted challenger score over the rung's pairs — the exact measure
+/// `ka/ladder.py` reports for exhaustive certs. `pairs` is one entry per book
+/// line: `(count weight, challenger pair points 0..=2)` (each pair is two
+/// color-swapped games; win 1, draw 0.5 per game). Returns the weighted
+/// PER-GAME score in `[0, 1]`, or `None` when no weighted games were played —
+/// callers must treat `None` as "the rung never ran", never as 0.5.
+pub fn count_weighted_score(pairs: &[(f64, f64)]) -> Option<f64> {
+    let wtot: f64 = pairs.iter().map(|(w, _)| *w).sum();
+    if wtot <= 0.0 {
+        return None;
+    }
+    Some(pairs.iter().map(|(w, s)| w * (s / 2.0)).sum::<f64>() / wtot)
+}
+
+/// The human-book rung's veto verdict: `Some(reason)` cancels the promotion.
+///
+/// * An EMPTY rung (no games / no weighted score) is a HARD veto — "the match
+///   never ran" must never read as "it passed" (the anchor-pool lesson).
+/// * Below-floor weighted score vetoes. The rung is exhaustive (every line
+///   played exactly once per color), so unlike the pool rung there is no
+///   sampling noise to model: the point estimate IS the measurement.
+pub fn human_rung_verdict(weighted: Option<f64>, n_games: u32, floor: f64) -> Option<String> {
+    match weighted {
+        None => Some("no weighted games played — empty rung is a hard veto".to_string()),
+        Some(_) if n_games == 0 => {
+            Some("no games played — empty rung is a hard veto".to_string())
+        }
+        Some(w) if w < floor => Some(format!("weighted score {w:.3} < {floor:.2} floor")),
+        Some(_) => None,
+    }
+}
+
 /// The product of one self-play game: the per-move samples (values already
 /// assigned), the game result, and the number of plies played.
 pub struct GameOutcome {
@@ -287,6 +553,12 @@ pub struct GameOutcome {
 /// (Known theoretical edge: rare jump-tempo positions where stepping ADJACENT to
 /// the opponent to bait/deny a jump beats pure distance-greedy. Both sides using
 /// the same policy keeps self-play symmetric; exact race minimax is future work.)
+///
+/// # NO PRODUCTION CALLER (audited 2026-08-12, item E / `runs/engine_sprint/race_audit.md`)
+/// Every shortcut — self-play, eval and webserve — goes through
+/// [`race_policy_move`] → [`race_solve`], the *exact* solve. This function is
+/// reached only from tests. Do not wire it into a decision path: use
+/// [`race_solve`]. Kept as the documented greedy baseline the exact solver fixed.
 pub fn race_move(s: &GameState) -> Option<Move> {
     if s.walls_left[0] != 0 || s.walls_left[1] != 0 {
         return None;
@@ -304,6 +576,104 @@ pub fn race_move(s: &GameState) -> Option<Move> {
         }
     }
     best.map(|(mv, _)| mv)
+}
+
+/// The bare M14 distance band: **hands empty** and `d_mover <= d_opp - 1`.
+///
+/// # THIS IS NOT A WIN CLAIM. Do not use it as one.
+/// The literature result ("the shortest-path racer wins from a strict 1-tempo
+/// lead", runs/solve_proofs/verdict.md §6.1 / claim M14) is certified on
+/// **9×9 k=0** — the *empty* board — and on 5×5 k=1, i.e. two walls on a 5×5
+/// board. It does **not** survive the transfer to walled 9×9 boards. Measured by
+/// `tests/race_vectors.rs::racer_cutoff_domain_census` against the exact
+/// retrograde solver on 242 frozen 9×9 boards (0…20 placed walls):
+///
+/// ```text
+/// bare band fires 1,093,865 times  ->  41 of those positions are NOT wins
+/// ```
+///
+/// and the engine's own [`race_solve`] independently confirms every one of them.
+/// The mechanism is a goalkeeper: the mover's shortest route runs through the
+/// opponent's cell inside a walled corridor, where the permissive jump lands
+/// *past* the doorway instead of through it, so the tempo count is a fiction.
+/// No cheap local guard repairs it — forbidding contact leaves 23 violations,
+/// forbidding the opponent from standing on the mover's shortest-path bundle
+/// leaves 12, both together leave 12.
+///
+/// Use it as a *feature* / move-ordering hint. For a verdict, call
+/// [`race_solve`] (a full exact solve of the same frozen game — the only sound
+/// answer at 9×9, and already what every production call site uses) or
+/// [`racer_cutoff`] (the same band restricted to the certified domain).
+#[inline]
+pub fn racer_band(s: &GameState) -> bool {
+    if s.walls_left != [0, 0] {
+        return false;
+    }
+    let me = s.side as usize;
+    let (Some(dm), Some(dop)) = (
+        goal_distance(s.pawn[me], GOAL[me], s.hblock, s.vblock),
+        goal_distance(s.pawn[1 - me], GOAL[1 - me], s.hblock, s.vblock),
+    ) else {
+        return false;
+    };
+    // NEVER `dm <= dop` — see racer_cutoff's tightness note.
+    dm + 1 <= dop
+}
+
+/// EXACTLY TIGHT racer cutoff (solve_proofs §6.1 / M14), restricted to the
+/// domain where the certificate actually holds — a PROVEN-WIN verdict for the
+/// side to move with no search and no retrograde table.
+///
+/// ```text
+/// both hands empty  AND  no walls on the board  AND  d_mover <= d_opp - 1
+///     =>  the MOVER WINS
+/// ```
+///
+/// `Some(true)` = the side to move has a forced win. `None` = **no verdict** —
+/// the position may be a win, a draw or a loss; the caller must search or call
+/// [`race_solve`]. This function NEVER returns `Some(false)`: it is a one-sided
+/// certificate, not an evaluation.
+///
+/// # The `+ 1` is load-bearing — do not "simplify" it away
+/// The band is **exactly tight**. Relaxing `d_mover + 1 <= d_opp` to
+/// `d_mover <= d_opp` admits **10 / 21 / 36 genuine LOSSES** at N = 5 / 7 / 9
+/// (runs/solve_proofs/verdict.md §6.1, `proof_menger.md` §S3, claim M14). On the
+/// 9×9 board those 36 are the head-on files: e.g. mover P0 on `(row 3, col 0)`,
+/// P1 on `(row 5, col 0)`, both distance 5 — P0 to move **loses in 10 plies**,
+/// because stepping into contact hands P1 the free straight jump and with it the
+/// tempo. The wall-free **start position** with empty hands is one of the 36.
+/// `tests/race_vectors.rs::relaxed_racer_band_has_real_losses` and
+/// `racer_cutoff_boundary_counterexamples` both fail the moment the `+ 1` goes.
+///
+/// # The empty-board gate is load-bearing too
+/// See [`racer_band`]: the same inequality, applied with walls on the board,
+/// is a **false proof 41 times in 1,093,865 firings** across 242 exact 9×9
+/// boards. Widening this gate re-introduces those. In practice this means the
+/// cutoff never fires in a real game (hands are empty only after all 20 walls
+/// are placed) — which is the honest answer: at 9×9 there is no cheap sound
+/// racer cutoff, and [`race_solve`] is the one to use.
+///
+/// # Relationship to [`race_solve`]
+/// `race_solve` is a full exact retrograde solve of the same frozen pawn game:
+/// strictly stronger (it decides draws and losses too, and it wins positions
+/// outside this band, on any board) and more expensive (~13k-state DP vs 2 BFS).
+#[inline]
+pub fn racer_cutoff(s: &GameState) -> Option<bool> {
+    // Walls in ANY hand => out of the certified domain. (Note this is STRICTER
+    // than race_solve's gate, which only needs the OPPONENT's hand empty.)
+    if s.walls_left != [0, 0] {
+        return None;
+    }
+    // Walls ON the board => out of the certified domain as well; the transfer
+    // to walled 9x9 is measurably false. Do NOT relax this.
+    if s.hblock != 0 || s.vblock != 0 {
+        return None;
+    }
+    if racer_band(s) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// The immediate WINNING move — a pawn move (jumps included) that lands on the
@@ -732,6 +1102,16 @@ pub fn play_self_play_game<E: Evaluator>(
     cfg: &GameConfig,
     rng: &mut Rng,
 ) -> GameOutcome {
+    // The completed-Q target mode needs the batched Gumbel machinery
+    // ([`crate::mcts::run_gumbel_root`] is `BatchEvaluator`-only). Refuse
+    // loudly rather than silently record visit targets under a stamp that
+    // says `completed_q`. Env unset (the default) never trips this.
+    assert_eq!(
+        gumbel_targets_m(),
+        0,
+        "QUORIDOR_GUMBEL_TARGETS requires the batched self-play path \
+         (play_self_play_game_batched, batch_l > 1)"
+    );
     let mut state = start;
     let mut samples = Vec::new();
     // Real ply of each recorded sample — value discounting must use PLIES to the
@@ -792,7 +1172,7 @@ pub fn play_self_play_game<E: Evaluator>(
             // wall counts. One-hot sample = perfect terminal supervision.
             if let Some(mv) = instant_win_move(&state) {
                 let a = move_to_index(&state, mv);
-                samples.push(Sample::record(&state, &[(a, 1.0)]));
+                samples.push(Sample::record_planes(&state, &[(a, 1.0)], cfg.record_planes));
                 sample_plies.push(ply);
                 sample_qs.push(f32::NAN);
                 state.make_move(mv);
@@ -802,7 +1182,7 @@ pub fn play_self_play_game<E: Evaluator>(
             }
             if let Some(mv) = race_policy_move(&state) {
                 let a = move_to_index(&state, mv);
-                samples.push(Sample::record(&state, &[(a, 1.0)]));
+                samples.push(Sample::record_planes(&state, &[(a, 1.0)], cfg.record_planes));
                 sample_plies.push(ply);
                 sample_qs.push(f32::NAN);
                 state.make_move(mv);
@@ -814,7 +1194,7 @@ pub fn play_self_play_game<E: Evaluator>(
             // gates inside — rarely attempts, never wrong).
             if let Some(mv) = forced_win_move(&state) {
                 let a = move_to_index(&state, mv);
-                samples.push(Sample::record(&state, &[(a, 1.0)]));
+                samples.push(Sample::record_planes(&state, &[(a, 1.0)], cfg.record_planes));
                 sample_plies.push(ply);
                 sample_qs.push(f32::NAN);
                 state.make_move(mv);
@@ -875,7 +1255,7 @@ pub fn play_self_play_game<E: Evaluator>(
             } else {
                 res.policy()
             };
-            samples.push(Sample::record(&state, &target));
+            samples.push(Sample::record_planes(&state, &target, cfg.record_planes));
             sample_plies.push(ply);
             sample_qs.push(res.root_value_side_to_move() as f32);
         }
@@ -970,6 +1350,15 @@ pub fn play_self_play_game_batched<B: BatchEvaluator>(
 ) -> GameOutcome {
     let mut state = start;
     let mut samples = Vec::new();
+    // EXACT VALUE LABELS (opt-in, QUORIDOR_EXACT_LABELS=1): per sampled
+    // position, an oracle/proof-exact stm-frame value target (NaN = none).
+    // Overrides the discounted-outcome + q_mix blend after the game — ground
+    // truth beats any estimate wherever it is provable (soft-solve part 3).
+    let mut sample_exact: Vec<f32> = Vec::new();
+    let mut exact_oracle = crate::solve::Oracle::new(8);
+    let mut exact_of = |s: &GameState| -> f32 {
+        crate::solve::exact_label(s, &mut exact_oracle, cfg.value_discount)
+    };
     // Real ply of each recorded sample — value discounting must use PLIES to the
     // end, not sample indices (samples are SPARSE under playout-cap
     // randomization: cheap moves record nothing).
@@ -1023,9 +1412,10 @@ pub fn play_self_play_game_batched<B: BatchEvaluator>(
             // wall counts. One-hot sample = perfect terminal supervision.
             if let Some(mv) = instant_win_move(&state) {
                 let a = move_to_index(&state, mv);
-                samples.push(Sample::record(&state, &[(a, 1.0)]));
+                samples.push(Sample::record_planes(&state, &[(a, 1.0)], cfg.record_planes));
                 sample_plies.push(ply);
                 sample_qs.push(f32::NAN);
+                sample_exact.push(exact_of(&state));
                 state.make_move(mv);
                 ply += 1;
                 carry = None;
@@ -1033,9 +1423,10 @@ pub fn play_self_play_game_batched<B: BatchEvaluator>(
             }
             if let Some(mv) = race_policy_move(&state) {
                 let a = move_to_index(&state, mv);
-                samples.push(Sample::record(&state, &[(a, 1.0)]));
+                samples.push(Sample::record_planes(&state, &[(a, 1.0)], cfg.record_planes));
                 sample_plies.push(ply);
                 sample_qs.push(f32::NAN);
+                sample_exact.push(exact_of(&state));
                 state.make_move(mv);
                 ply += 1;
                 carry = None;
@@ -1045,9 +1436,10 @@ pub fn play_self_play_game_batched<B: BatchEvaluator>(
             // gates inside — rarely attempts, never wrong).
             if let Some(mv) = forced_win_move(&state) {
                 let a = move_to_index(&state, mv);
-                samples.push(Sample::record(&state, &[(a, 1.0)]));
+                samples.push(Sample::record_planes(&state, &[(a, 1.0)], cfg.record_planes));
                 sample_plies.push(ply);
                 sample_qs.push(f32::NAN);
+                sample_exact.push(exact_of(&state));
                 state.make_move(mv);
                 ply += 1;
                 carry = None;
@@ -1088,9 +1480,10 @@ pub fn play_self_play_game_batched<B: BatchEvaluator>(
                 rng,
                 if cfg.tree_reuse { carry.take() } else { None },
             );
-            samples.push(Sample::record(&state, &policy));
+            samples.push(Sample::record_planes(&state, &policy, cfg.record_planes));
             sample_plies.push(ply);
             sample_qs.push(root_v as f32);
+            sample_exact.push(exact_of(&state));
             if holdout
                 && would_resign_side.is_none()
                 && crate::selfplay::should_resign(root_v, resign_cfg)
@@ -1105,6 +1498,60 @@ pub fn play_self_play_game_batched<B: BatchEvaluator>(
             let mv = index_to_move(&state, best).expect("gumbel winner reconstructs");
             if cfg.tree_reuse {
                 carry = gres.extract_subtree(best);
+            } else {
+                carry = None;
+            }
+            state.make_move(mv);
+            ply += 1;
+            continue;
+        }
+
+        // COMPLETED-Q POLICY TARGETS (`QUORIDOR_GUMBEL_TARGETS`, env-gated):
+        // full moves search with Gumbel sequential halving purely for the
+        // TARGET — the recorded policy is [`crate::mcts::run_gumbel_root`]'s
+        // completed-Q improved policy over ALL legal root actions — while
+        // move SELECTION keeps the classic exploration semantics: sampled
+        // from that improved policy at the schedule's tau, the halving
+        // winner (argmax, no rng draw) once tau hits the argmax floor.
+        // Explicit `cfg.gumbel_m > 0` (the full Gumbel-move regime, handled
+        // above) wins over the env switch; env unset ⇒ `gt_m == 0` and this
+        // branch is dead code — byte-identical legacy behavior.
+        let gt_m = if cfg.gumbel_m == 0 { gumbel_targets_m() } else { 0 };
+        if gt_m > 0 && full_move {
+            let (best, policy, root_v, gres) = crate::mcts::run_gumbel_root(
+                state,
+                batch_eval,
+                move_sims,
+                cfg.params.c_puct,
+                gt_m,
+                move_bcfg,
+                rng,
+                if cfg.tree_reuse { carry.take() } else { None },
+            );
+            samples.push(Sample::record_planes(&state, &policy, cfg.record_planes));
+            sample_plies.push(ply);
+            sample_qs.push(root_v as f32);
+            sample_exact.push(exact_of(&state));
+            if holdout
+                && would_resign_side.is_none()
+                && crate::selfplay::should_resign(root_v, resign_cfg)
+            {
+                would_resign_side = Some(state.side);
+            }
+            if resign_active && crate::selfplay::should_resign(root_v, resign_cfg) {
+                resigned_winner = Some(1 - state.side);
+                ply += 1;
+                break;
+            }
+            let tau = cfg.params.temperature.tau(ply);
+            let a = if tau <= crate::TAU_ARGMAX_EPS {
+                best // argmax regime: play the halving winner, no rng draw
+            } else {
+                crate::selfplay::sample_policy_by_temperature(&policy, tau, rng)
+            };
+            let mv = index_to_move(&state, a).expect("gumbel-target action reconstructs");
+            if cfg.tree_reuse {
+                carry = gres.extract_subtree(a);
             } else {
                 carry = None;
             }
@@ -1144,9 +1591,10 @@ pub fn play_self_play_game_batched<B: BatchEvaluator>(
             } else {
                 res.policy()
             };
-            samples.push(Sample::record(&state, &target));
+            samples.push(Sample::record_planes(&state, &target, cfg.record_planes));
             sample_plies.push(ply);
             sample_qs.push(res.root_value_side_to_move() as f32);
+            sample_exact.push(exact_of(&state));
         }
 
         if holdout && would_resign_side.is_none() && res.should_resign(resign_cfg) {
@@ -1191,7 +1639,254 @@ pub fn play_self_play_game_batched<B: BatchEvaluator>(
             }
         }
     }
+    // EXACT LABELS override both the discounted outcome AND the q-blend:
+    // where the oracle/proof solver proved the position, the target is ground
+    // truth, not an estimate. (NaN entries = unproven, keep the blend.)
+    debug_assert_eq!(sample_exact.len(), samples.len());
+    for (s, &ev) in samples.iter_mut().zip(&sample_exact) {
+        if ev.is_finite() {
+            s.value = ev;
+        }
+    }
     // Auxiliary targets: moves-left + FINAL race differential (player frame).
+    let final_dd0 = {
+        let d0 =
+            goal_distance(state.pawn[0], GOAL[0], state.hblock, state.vblock).unwrap_or(81) as f32;
+        let d1 =
+            goal_distance(state.pawn[1], GOAL[1], state.hblock, state.vblock).unwrap_or(81) as f32;
+        ((d1 - d0) / crate::DIST_NORM).clamp(-1.0, 1.0)
+    };
+    for (s, &p) in samples.iter_mut().zip(&sample_plies) {
+        s.aux[0] = ((ply - p) as f32 / crate::sample::AUX_MOVES_LEFT_NORM).min(1.0);
+        s.aux[1] = if s.player == 0 { final_dd0 } else { -final_dd0 };
+    }
+    let resign_fp = if holdout {
+        Some(matches!((would_resign_side, &result), (Some(side), GameResult::Win(w)) if side == *w))
+    } else {
+        None
+    };
+    GameOutcome { samples, result, plies: ply, resign_fp }
+}
+
+/// One self-play game driven by the MONTE-CARLO GRAPH search
+/// ([`crate::mcgs::run_mcgs_batched_full`]) instead of the tree — item G's
+/// self-play driver.
+///
+/// A faithful mirror of [`play_self_play_game_batched`]: same opening book,
+/// same uniform-random opening plies, same race/mate shortcuts, same KataGo
+/// playout-cap randomization, same root noise, same forced playouts +
+/// policy-target pruning, same resignation (including the holdout FP report),
+/// same temperature schedule, same discounted / q-mixed / exact-label value
+/// targets, same auxiliary heads. Only the search differs, which is the whole
+/// point: an A/B against `play_self_play_game_batched` isolates GRAPH vs TREE.
+///
+/// ## Deliberate differences from the tree driver (all documented, none silent)
+/// * **Reuse is a persistent [`McgsGraph`], not an extracted subtree.** Under
+///   `cfg.tree_reuse` the same graph is threaded through every ply of the game,
+///   so EVERY transposition any earlier ply discovered keeps paying — strictly
+///   more reuse than `extract_subtree`. The graph is dropped at the end of the
+///   game. With `tree_reuse == false` a fresh graph is built per ply, matching
+///   the tree's fresh-tree semantics.
+/// * **Item F's denominator is applied here from day one.** Because a graph node
+///   is reachable from many plies (not just the previous one), inherited root
+///   visits inflate the raw counts more than in a tree; the recorded policy
+///   target therefore comes from [`McgsResult::policy`] /
+///   [`McgsResult::policy_pruned`], which normalize over THIS search's backups.
+/// * **No Gumbel branch.** `cfg.gumbel_m` has no graph analogue yet; this
+///   driver asserts it is 0 rather than silently ignoring it.
+///
+/// Default-off in production: the parallel self-play worker
+/// ([`crate::parallel::run_parallel_selfplay`] — the `gen_selfplay` /
+/// orchestrator data path) dispatches here only under `QUORIDOR_MCGS_DRIVER=1`
+/// ([`mcgs_driver_armed`]); env unset = the tree drivers, byte-identical.
+pub fn play_self_play_game_mcgs<B: BatchEvaluator>(
+    start: GameState,
+    batch_eval: &B,
+    cfg: &GameConfig,
+    mcfg: crate::mcgs::McgsBatchedConfig,
+    rng: &mut Rng,
+) -> GameOutcome {
+    assert_eq!(
+        cfg.gumbel_m, 0,
+        "gumbel_m has no MCGS analogue yet; use play_self_play_game_batched"
+    );
+    assert_eq!(
+        gumbel_targets_m(),
+        0,
+        "QUORIDOR_GUMBEL_TARGETS has no MCGS analogue yet; use play_self_play_game_batched"
+    );
+    let mut state = start;
+    let mut samples = Vec::new();
+    let mut sample_exact: Vec<f32> = Vec::new();
+    let mut exact_oracle = crate::solve::Oracle::new(8);
+    let mut exact_of = |s: &GameState| -> f32 {
+        crate::solve::exact_label(s, &mut exact_oracle, cfg.value_discount)
+    };
+    let mut sample_plies: Vec<u32> = Vec::new();
+    let mut sample_qs: Vec<f32> = Vec::new();
+    let mut ply = 0u32;
+
+    let resign_cfg = &cfg.params.resign;
+    let resign_active = resign_cfg.enabled && !resign_disabled_for_game(resign_cfg, rng);
+    let mut resigned_winner: Option<u8> = None;
+    let holdout = resign_cfg.enabled && !resign_active;
+    let mut would_resign_side: Option<u8> = None;
+
+    // HUMAN OPENING BOOK / OPENING DIVERSIFICATION — identical draws and
+    // identical rng consumption to the tree driver.
+    let mut book_opening = false;
+    if let Some(book) = &cfg.opening_book {
+        if cfg.opening_book_prob > 0.0
+            && rng.below(1_000_000) < (cfg.opening_book_prob * 1e6) as u32
+        {
+            ply += apply_book_opening(&mut state, book, rng) as u32;
+            book_opening = true;
+        }
+    }
+    if !book_opening && cfg.opening_random_plies > 0 {
+        let r = rng.below(cfg.opening_random_plies + 1);
+        for _ in 0..r {
+            if state.is_terminal() {
+                break;
+            }
+            let mut buf = MoveBuf::new();
+            generate_all_moves(&state, &mut buf);
+            let mv = buf.as_slice()[rng.below(buf.len as u32) as usize];
+            state.make_move(mv);
+            ply += 1;
+        }
+    }
+
+    // GRAPH REUSE: one graph for the whole game under `tree_reuse`, else a
+    // fresh graph every ply (the tree's fresh-tree semantics).
+    let mut graph = crate::mcgs::McgsGraph::new();
+
+    while !state.is_terminal() && ply < cfg.move_cap {
+        // Wall-less race shortcut — identical semantics to the tree drivers.
+        if cfg.race_shortcut {
+            if let Some(mv) = instant_win_move(&state) {
+                let a = move_to_index(&state, mv);
+                samples.push(Sample::record(&state, &[(a, 1.0)]));
+                sample_plies.push(ply);
+                sample_qs.push(f32::NAN);
+                sample_exact.push(exact_of(&state));
+                state.make_move(mv);
+                ply += 1;
+                continue;
+            }
+            if let Some(mv) = race_policy_move(&state) {
+                let a = move_to_index(&state, mv);
+                samples.push(Sample::record(&state, &[(a, 1.0)]));
+                sample_plies.push(ply);
+                sample_qs.push(f32::NAN);
+                sample_exact.push(exact_of(&state));
+                state.make_move(mv);
+                ply += 1;
+                continue;
+            }
+            if let Some(mv) = forced_win_move(&state) {
+                let a = move_to_index(&state, mv);
+                samples.push(Sample::record(&state, &[(a, 1.0)]));
+                sample_plies.push(ply);
+                sample_qs.push(f32::NAN);
+                sample_exact.push(exact_of(&state));
+                state.make_move(mv);
+                ply += 1;
+                continue;
+            }
+        }
+
+        // KataGo PLAYOUT-CAP RANDOMIZATION — same draw, same rng consumption.
+        let cap_rand = cfg.cheap_sims > 0 && cfg.full_search_prob < 1.0;
+        let full_move =
+            !cap_rand || rng.below(1_000_000) < (cfg.full_search_prob * 1_000_000.0) as u32;
+        let move_sims = if full_move { cfg.params.n_sims } else { cfg.cheap_sims };
+        let move_noise = full_move && cfg.use_root_noise;
+
+        let mut move_cfg = mcfg;
+        // Cheap moves record no sample, so in the argmax regime early stop is
+        // provably free; full moves NEVER early-stop (their distribution is a
+        // training target).
+        if !full_move && cfg.params.temperature.tau(ply) <= crate::TAU_ARGMAX_EPS {
+            move_cfg.early_stop = true;
+            move_cfg.solver = true;
+        }
+        if full_move && move_noise {
+            move_cfg.forced_k = cfg.forced_k;
+        } else {
+            move_cfg.forced_k = 0.0;
+        }
+
+        if !cfg.tree_reuse {
+            graph.clear();
+        }
+        let res = crate::mcgs::run_mcgs_batched_full(
+            &mut graph,
+            state,
+            batch_eval,
+            move_sims,
+            cfg.params.c_puct,
+            move_cfg,
+            move_noise.then_some(&cfg.params.root_noise),
+            move_noise.then_some(&mut *rng),
+            None,
+        );
+
+        if full_move {
+            let target = if move_noise && cfg.forced_k > 0.0 {
+                res.policy_pruned(cfg.forced_k)
+            } else {
+                res.policy()
+            };
+            samples.push(Sample::record(&state, &target));
+            sample_plies.push(ply);
+            sample_qs.push(res.root_q as f32);
+            sample_exact.push(exact_of(&state));
+        }
+
+        if holdout && would_resign_side.is_none() && res.should_resign(resign_cfg) {
+            would_resign_side = Some(state.side);
+        }
+        if resign_active && res.should_resign(resign_cfg) {
+            resigned_winner = Some(1 - state.side);
+            ply += 1;
+            break;
+        }
+
+        let tau = cfg.params.temperature.tau(ply);
+        let a = res.sample_action(tau, rng);
+        let mv = index_to_move(&state, a).expect("sampled action reconstructs to a legal move");
+        state.make_move(mv);
+        ply += 1;
+    }
+
+    let result = if let Some(w) = resigned_winner {
+        GameResult::Win(w)
+    } else if state.is_terminal() {
+        GameResult::Win(winner(&state).expect("terminal has a winner"))
+    } else {
+        match cfg.cap_scoring {
+            CapScoring::Draw => GameResult::CapDraw,
+            CapScoring::GoalDistance => GameResult::CapGoalDistance {
+                score_p0: cap_goal_distance_score(&state),
+            },
+        }
+    };
+
+    assign_values_discounted_at(&mut samples, &sample_plies, ply, result, cfg.value_discount);
+    if cfg.q_mix > 0.0 {
+        for (s, &q) in samples.iter_mut().zip(&sample_qs) {
+            if q.is_finite() {
+                s.value = (1.0 - cfg.q_mix) * s.value + cfg.q_mix * q;
+            }
+        }
+    }
+    debug_assert_eq!(sample_exact.len(), samples.len());
+    for (s, &ev) in samples.iter_mut().zip(&sample_exact) {
+        if ev.is_finite() {
+            s.value = ev;
+        }
+    }
     let final_dd0 = {
         let d0 =
             goal_distance(state.pawn[0], GOAL[0], state.hblock, state.vblock).unwrap_or(81) as f32;
@@ -1302,6 +1997,42 @@ mod tests {
             assert!(s.policy == b.policy, "policy mismatch at ply {i}");
             assert_eq!(s.value.to_bits(), b.value.to_bits(), "value mismatch at ply {i}");
             assert_eq!(s.player, b.player, "player mismatch at ply {i}");
+        }
+    }
+
+    // --- planes-aware recording: record_planes=20 yields v20 samples --------- //
+    /// End-to-end guard for the run-level plane threading (prod11): a game
+    /// played with `record_planes = 20` records every sample at TENSOR_LEN20
+    /// with the 16-plane prefix byte-identical to the 16p run of the same seed
+    /// (encode20's prefix contract), and everything else (policy/value/player/
+    /// plies) identical — the plane count changes ONLY the tensor width.
+    #[test]
+    fn record_planes_20_yields_v20_samples() {
+        let mut cfg16 = test_cfg(24, 200);
+        cfg16.record_planes = 16;
+        let mut cfg20 = test_cfg(24, 200);
+        cfg20.record_planes = 20;
+
+        let mut rng_a = Rng::new(0x2020);
+        let g16 = play_self_play_game(GameState::start(), &goal_biased, &cfg16, &mut rng_a);
+        let mut rng_b = Rng::new(0x2020);
+        let g20 = play_self_play_game(GameState::start(), &goal_biased, &cfg20, &mut rng_b);
+
+        assert_eq!(g16.plies, g20.plies);
+        assert_eq!(g16.samples.len(), g20.samples.len());
+        assert!(!g20.samples.is_empty(), "vacuous: game recorded no samples");
+        for (s16, s20) in g16.samples.iter().zip(&g20.samples) {
+            assert_eq!(s16.state.len(), crate::TENSOR_LEN);
+            assert_eq!(s20.state.len(), crate::TENSOR_LEN20);
+            // encode20's planes 0..15 are byte-identical to encode16.
+            assert!(s16
+                .state
+                .iter()
+                .zip(s20.state.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(s16.policy == s20.policy);
+            assert_eq!(s16.value.to_bits(), s20.value.to_bits());
+            assert_eq!(s16.player, s20.player);
         }
     }
 
@@ -1444,6 +2175,159 @@ mod tests {
         let mut rng2 = Rng::new(21);
         let g2 = play_self_play_game_batched(GameState::start(), &goal_biased_batch, &cfg, bcfg, &mut rng2);
         assert_eq!(g.plies, g2.plies, "gumbel self-play must be deterministic");
+    }
+
+    // --- completed-Q policy targets (QUORIDOR_GUMBEL_TARGETS) ---------------- //
+    /// The pure env parse behind the gate: `"1"` = paper-default m=16, an
+    /// explicit `m >= 2` passes through, everything else (unset/`0`/garbage)
+    /// is OFF — the default-off contract in one table.
+    #[test]
+    fn gumbel_targets_env_parse() {
+        assert_eq!(parse_gumbel_targets(None), 0, "unset = off");
+        assert_eq!(parse_gumbel_targets(Some("0")), 0, "0 = off");
+        assert_eq!(parse_gumbel_targets(Some("")), 0, "empty = off");
+        assert_eq!(parse_gumbel_targets(Some("soup")), 0, "garbage = off");
+        assert_eq!(parse_gumbel_targets(Some("-4")), 0, "negative = off");
+        assert_eq!(parse_gumbel_targets(Some("1")), 16, "1 = armed, paper-default m");
+        assert_eq!(parse_gumbel_targets(Some(" 1 ")), 16, "whitespace tolerated");
+        assert_eq!(parse_gumbel_targets(Some("2")), 2);
+        assert_eq!(parse_gumbel_targets(Some("8")), 8);
+        assert_eq!(parse_gumbel_targets(Some("32")), 32);
+        // And the default-off gate itself (env is never set under the test
+        // runner): the production read must resolve to 0.
+        GUMBEL_TARGETS_TEST_OVERRIDE.with(|c| assert_eq!(c.get(), None));
+        assert_eq!(gumbel_targets_m(), 0, "test env must default off");
+    }
+
+    /// The ARMED path's TARGET is `run_gumbel_root`'s completed-Q improved
+    /// policy: on a constructed position it must (a) be a normalized
+    /// distribution covering EVERY legal action, and (b) differ from the
+    /// visit-count distribution of the very same search — support alone
+    /// separates them (completed-Q spans all legal actions; m-candidate
+    /// halving visits at most m children).
+    #[test]
+    fn gumbel_target_policy_differs_from_visit_distribution() {
+        let start = GameState::start();
+        let mut rng = Rng::new(0x6B7);
+        let (best, policy, _v, res) = crate::mcts::run_gumbel_root(
+            start,
+            &goal_biased_batch,
+            64,
+            crate::mcts::DEFAULT_C_PUCT,
+            8,
+            BatchedConfig::new(4),
+            &mut rng,
+            None,
+        );
+        // (a) normalized over ALL legal actions.
+        let mut mask = [false; ACTION_COUNT];
+        legal_mask_into(&start, &mut mask);
+        let n_legal = mask.iter().filter(|&&m| m).count();
+        assert_eq!(policy.len(), n_legal, "completed-Q must cover every legal action");
+        assert!(policy.iter().all(|&(a, _)| mask[a]), "no illegal action in the target");
+        assert!(policy.iter().any(|&(a, _)| a == best), "winner must be in the target");
+        let sum: f32 = policy.iter().map(|&(_, p)| p).sum();
+        assert!((sum - 1.0).abs() < 1e-4, "target must normalize, got {sum}");
+        // (b) differs from the visit distribution of the same search: halving
+        // restricted to 8 candidates gives POSITIVE visit mass to at most 8
+        // root actions (the rest sit at exactly 0.0 in `res.policy()`), while
+        // the completed-Q softmax puts STRICTLY POSITIVE mass on every legal
+        // action — the two can never be the same distribution here.
+        assert!(
+            policy.iter().all(|&(_, p)| p > 0.0),
+            "completed-Q softmax must be strictly positive on every legal action"
+        );
+        let visits = res.policy();
+        let visit_support = visits.iter().filter(|&&(_, p)| p > 0.0).count();
+        assert!(
+            visit_support <= 8 && policy.len() > visit_support,
+            "completed-Q positive support ({}) must exceed the visit positive support ({})",
+            policy.len(),
+            visit_support
+        );
+    }
+
+    /// End-to-end ARMED loop (via the per-thread test override — the env
+    /// OnceLock stays untouched for sibling tests): a full batched self-play
+    /// game under `QUORIDOR_GUMBEL_TARGETS` semantics must terminate, record
+    /// a normalized policy for every sample, be deterministic per seed, stamp
+    /// `policy_target = "completed_q"`, and record a DIFFERENT start-position
+    /// target than the default-off game of the same seed (visits vs
+    /// completed-Q at the shared root).
+    #[test]
+    fn gumbel_targets_armed_selfplay_records_completed_q() {
+        let mut cfg = GameConfig::default();
+        cfg.params.n_sims = 48;
+        cfg.move_cap = 200;
+        cfg.tree_reuse = true;
+        let bcfg = BatchedConfig::new(4);
+
+        GUMBEL_TARGETS_TEST_OVERRIDE.with(|c| c.set(Some(8)));
+        assert_eq!(gumbel_targets_m(), 8, "override must arm the gate");
+        assert_eq!(
+            cfg.label_convention().policy_target,
+            "completed_q",
+            "armed stamp must say completed_q"
+        );
+        let mut rng = Rng::new(33);
+        let armed =
+            play_self_play_game_batched(GameState::start(), &goal_biased_batch, &cfg, bcfg, &mut rng);
+        assert!(!armed.samples.is_empty());
+        for (i, s) in armed.samples.iter().enumerate() {
+            let sum: f32 = s.policy.iter().sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-3,
+                "armed policy target at sample {i} must normalize ({sum})"
+            );
+        }
+        let mut rng2 = Rng::new(33);
+        let armed2 =
+            play_self_play_game_batched(GameState::start(), &goal_biased_batch, &cfg, bcfg, &mut rng2);
+        assert_eq!(armed.plies, armed2.plies, "armed self-play must be deterministic");
+        assert!(
+            armed.samples[0].policy == armed2.samples[0].policy,
+            "armed self-play must be deterministic (start target)"
+        );
+
+        // Disarm (back to production default for this thread) and replay the
+        // same seed: the start-position target must differ (completed-Q vs
+        // visit distribution over the same root).
+        GUMBEL_TARGETS_TEST_OVERRIDE.with(|c| c.set(None));
+        assert_eq!(gumbel_targets_m(), 0, "override cleared = default off");
+        assert_eq!(cfg.label_convention().policy_target, "visits");
+        // gumbel_m config (the full Gumbel regime) also stamps completed_q.
+        let mut gm_cfg = GameConfig::default();
+        gm_cfg.gumbel_m = 8;
+        assert_eq!(gm_cfg.label_convention().policy_target, "completed_q");
+        let mut rng3 = Rng::new(33);
+        let off =
+            play_self_play_game_batched(GameState::start(), &goal_biased_batch, &cfg, bcfg, &mut rng3);
+        assert!(
+            armed.samples[0].policy != off.samples[0].policy,
+            "armed start-position target must differ from the visit distribution"
+        );
+    }
+
+    // --- MCGS self-play driver gate (QUORIDOR_MCGS_DRIVER) ------------------- //
+    /// Default-off contract + stamp provenance: under the test runner the env
+    /// is never set, so the gate must read OFF and the stamp must say
+    /// `"tree"`; arming the per-thread override flips the stamp to `"mcgs"`
+    /// and clearing it restores the default — the same arm/disarm shape as
+    /// the completed-Q gate test above. (The actual armed DISPATCH is proven
+    /// byte-exact in `parallel::tests::parallel_selfplay_mcgs_driver_dispatch`,
+    /// next to the seam.)
+    #[test]
+    fn mcgs_driver_gate_defaults_off_and_stamps() {
+        MCGS_DRIVER_TEST_OVERRIDE.with(|c| assert_eq!(c.get(), None));
+        assert!(!mcgs_driver_armed(), "test env must default off");
+        let cfg = GameConfig::default();
+        assert_eq!(cfg.label_convention().search_driver, "tree", "default stamp must say tree");
+        MCGS_DRIVER_TEST_OVERRIDE.with(|c| c.set(Some(true)));
+        assert!(mcgs_driver_armed(), "override must arm the gate");
+        assert_eq!(cfg.label_convention().search_driver, "mcgs", "armed stamp must say mcgs");
+        MCGS_DRIVER_TEST_OVERRIDE.with(|c| c.set(None));
+        assert!(!mcgs_driver_armed(), "override cleared = default off");
+        assert_eq!(cfg.label_convention().search_driver, "tree");
     }
 
     // --- playout-cap randomization ------------------------------------------ //
@@ -1624,6 +2508,146 @@ mod tests {
             w == 0,
             p0_wins,
             "rollout winner must match the exact solve verdict (guard={guard})"
+        );
+    }
+
+    // --- racer cutoff (item E / solve_proofs M14) --------------------------- //
+    /// The **boundary counterexamples**, hard-coded so they survive without the
+    /// exported vector files: positions with `d_mover == d_opp` where the mover
+    /// is a genuine LOSS. If anyone ever "simplifies" `dm + 1 <= dop` to
+    /// `dm <= dop`, [`racer_cutoff`] would claim a PROVEN WIN in every one of
+    /// them. `tests/race_vectors.rs` proves there are exactly 36 such positions
+    /// on the empty 9×9 board; these are three of them.
+    #[test]
+    fn racer_cutoff_boundary_counterexamples() {
+        // (row, col) in the engine frame; P0 races to row 8, P1 to row 0.
+        let cases: [(u8, u8, u8); 3] = [
+            // The WALL-FREE START POSITION with empty hands: d0 = d1 = 8, P0 to
+            // move — and P0 LOSES. This is the published 9×9 k=0 permissive
+            // result (P1 win); the head-on e-file corridor hands the second
+            // mover the free straight jump.
+            (4, 76, 0),
+            // (row 3, col 0) vs (row 5, col 0), both distance 5, P0 to move:
+            // exact DTM 10 LOSS.
+            (3 * 9, 5 * 9, 0),
+            // The 180°-rotated twin, P1 to move: (row 3, col 8) / (row 5, col 8).
+            (3 * 9 + 8, 5 * 9 + 8, 1),
+        ];
+        for (p0, p1, side) in cases {
+            let mut s = GameState::start();
+            s.walls_left = [0, 0];
+            s.pawn = [p0, p1];
+            s.side = side;
+            let me = side as usize;
+            let dm = goal_distance(s.pawn[me], GOAL[me], s.hblock, s.vblock).unwrap();
+            let dop = goal_distance(s.pawn[1 - me], GOAL[1 - me], s.hblock, s.vblock).unwrap();
+            assert_eq!(dm, dop, "test vector must sit exactly ON the boundary");
+
+            // The exact retrograde solve is the ground truth: NOT a win.
+            let (_, win) = race_solve(&s).expect("hands empty => solvable");
+            assert!(
+                !win,
+                "p0={p0} p1={p1} side={side}: the exact solve calls this a non-win, \
+                 so the relaxed `d_mover <= d_opp` racer rule would be UNSOUND here"
+            );
+            // Therefore the cutoff must refuse.
+            assert_eq!(
+                racer_cutoff(&s),
+                None,
+                "racer_cutoff must NOT fire at d_mover == d_opp (the `+ 1` in \
+                 `dm + 1 <= dop` is load-bearing: 10/21/36 real losses at N=5/7/9)"
+            );
+        }
+    }
+
+    /// Domain + polarity: refuses with any wall in hand (either hand), refuses
+    /// when behind, fires one step inside the band, and never returns
+    /// `Some(false)`.
+    #[test]
+    fn racer_cutoff_domain_and_polarity() {
+        let mut s = GameState::start();
+        s.pawn = [3 * 9, 5 * 9]; // d0 = 5, d1 = 5
+        s.side = 0;
+
+        // Walls in hand: out of the certified domain, whatever the distances.
+        s.walls_left = [10, 10];
+        assert_eq!(racer_cutoff(&s), None);
+        s.pawn = [7 * 9, 7 * 9 + 4]; // d0 = 1, d1 = 7 — a huge lead
+        assert_eq!(racer_cutoff(&s), None, "our own walls still leave the domain");
+        s.walls_left = [1, 0];
+        assert_eq!(racer_cutoff(&s), None, "one wall in OUR hand is still out of domain");
+        s.walls_left = [0, 1];
+        assert_eq!(racer_cutoff(&s), None, "a wall in the OPPONENT's hand is out of domain");
+
+        // Hands empty and a strict 1-tempo lead: fires, and it is really a win.
+        s.walls_left = [0, 0];
+        assert_eq!(racer_cutoff(&s), Some(true));
+        assert!(race_solve(&s).unwrap().1, "the exact solve must agree");
+
+        // Behind or level: no verdict (never `Some(false)`).
+        s.pawn = [0 * 9 + 4, 7 * 9 + 4]; // d0 = 8, d1 = 1
+        assert_eq!(racer_cutoff(&s), None);
+        s.pawn = [3 * 9, 5 * 9]; // level
+        assert_eq!(racer_cutoff(&s), None);
+
+        // A wall ON the board leaves the certified domain (see the walled
+        // counterexample below), even though the raw band still fires.
+        let mut w = GameState::start();
+        w.walls_left = [0, 0];
+        w.pawn = [6 * 9 + 4, 2 * 9 + 4]; // d0 = 2, d1 = 2 before the wall
+        w.side = 0;
+        assert!(!racer_band(&w), "level before the wall");
+        w.setup_wall(crate::slot(1, 3) as usize, true); // H wall under P1: lengthens d1
+        let d1 = goal_distance(w.pawn[1], GOAL[1], w.hblock, w.vblock).unwrap();
+        assert!(d1 >= 3, "the wall must actually lengthen P1's route (got {d1})");
+        assert!(racer_band(&w), "the raw band fires with walls on the board");
+        assert_eq!(racer_cutoff(&w), None, "...but the CUTOFF refuses: walls on board");
+    }
+
+    /// The **walled counterexample**: the M14 inequality is a FALSE PROOF once
+    /// walls are on a 9×9 board, which is why [`racer_cutoff`] carries the
+    /// empty-board gate. Position found by the exact-vector census
+    /// (`tests/race_vectors.rs::racer_cutoff_domain_census`, board 30 of the
+    /// seed-20260811 set): 12 placed walls, both hands empty, P0 to move with a
+    /// strict 1-tempo lead (`d = 5` vs `6`) — and P0 **loses in 12 plies**.
+    ///
+    /// Mechanism: P0's south and west edges are walled, so its only route runs
+    /// north through the square P1 occupies; the permissive jump lands *past*
+    /// the doorway at (4,7) instead of through it, and P1 simply steps back in.
+    /// A shortest-path count cannot see a goalkeeper.
+    #[test]
+    fn racer_band_is_a_false_proof_with_walls_on_board() {
+        let mut s = GameState::start();
+        s.walls_left = [0, 0];
+        for sl in [0usize, 6, 29, 43, 55] {
+            s.setup_wall(sl, true);
+        }
+        for sl in [13usize, 16, 20, 25, 53, 54, 58] {
+            s.setup_wall(sl, false);
+        }
+        s.pawn = [6 * 9 + 7, 5 * 9 + 7];
+        s.side = 0;
+
+        let dm = goal_distance(s.pawn[0], GOAL[0], s.hblock, s.vblock).unwrap();
+        let dop = goal_distance(s.pawn[1], GOAL[1], s.hblock, s.vblock).unwrap();
+        assert_eq!((dm, dop), (5, 6), "the counterexample must keep its 1-tempo lead");
+
+        // The raw band claims a win here...
+        assert!(racer_band(&s), "this is exactly the M14 band");
+        // ...and the exact solver says the mover does NOT win.
+        let (_, win) = race_solve(&s).expect("hands empty => solvable");
+        assert!(
+            !win,
+            "the exact retrograde solve must refute the band here — if this ever \
+             passes, re-run runs/engine_sprint/export_race_vectors.py, something moved"
+        );
+        // Therefore the cutoff must refuse: the empty-board gate is not optional.
+        assert_eq!(
+            racer_cutoff(&s),
+            None,
+            "racer_cutoff must NOT fire with walls on the board — the M14 certificate \
+             covers 9x9 k=0 only, and the bare band is a false proof 41 times in \
+             1,093,865 firings across 242 exact 9x9 boards"
         );
     }
 
@@ -1811,5 +2835,266 @@ mod tests {
         assert_eq!(starts.len(), 2, "dedup + full-replay filter");
         assert!(starts.iter().all(|s| !s.is_terminal()));
         assert!(starts.iter().all(|s| s.side == 0), "even-ply openings leave P0 to move");
+    }
+
+    // --- human-book gate stratum (gen4 phase 1) ---------------------------- //
+
+    /// CLOSURE: the stratum is env-gated and DEFAULT OFF — with no
+    /// `QUORIDOR_GATE_HUMAN_BOOK` the spec is `None` and the orchestrator's
+    /// rung block is never entered, so the gate is byte-identical to the
+    /// pre-stratum gate. Parsing: floor/top defaults, overrides, junk values.
+    #[test]
+    fn human_gate_spec_default_off_and_parsing() {
+        // Default off: no env at all.
+        assert_eq!(HumanGateSpec::from_lookup(|_| None), None);
+        // An empty/whitespace book path is still OFF (not an armed empty rung).
+        assert_eq!(
+            HumanGateSpec::from_lookup(|k| (k == "QUORIDOR_GATE_HUMAN_BOOK")
+                .then(|| "  ".to_string())),
+            None
+        );
+        // Book alone arms with the documented defaults.
+        let spec = HumanGateSpec::from_lookup(|k| {
+            (k == "QUORIDOR_GATE_HUMAN_BOOK").then(|| "book.jsonl".to_string())
+        })
+        .expect("armed");
+        assert_eq!(spec.book_path, "book.jsonl");
+        assert_eq!(spec.floor, 0.45);
+        assert_eq!(spec.top_n, 20);
+        // Explicit overrides.
+        let spec = HumanGateSpec::from_lookup(|k| match k {
+            "QUORIDOR_GATE_HUMAN_BOOK" => Some("b.jsonl".to_string()),
+            "QUORIDOR_GATE_HUMAN_FLOOR" => Some("0.55".to_string()),
+            "QUORIDOR_GATE_HUMAN_TOP" => Some("5".to_string()),
+            _ => None,
+        })
+        .expect("armed");
+        assert_eq!((spec.floor, spec.top_n), (0.55, 5));
+        // Junk floor/top fall back to the defaults instead of arming nonsense.
+        let spec = HumanGateSpec::from_lookup(|k| match k {
+            "QUORIDOR_GATE_HUMAN_BOOK" => Some("b.jsonl".to_string()),
+            "QUORIDOR_GATE_HUMAN_FLOOR" => Some("1.7".to_string()), // out of [0,1]
+            "QUORIDOR_GATE_HUMAN_TOP" => Some("zero".to_string()),
+            _ => None,
+        })
+        .expect("armed");
+        assert_eq!((spec.floor, spec.top_n), (0.45, 20));
+    }
+
+    /// Stratum start-set construction from a FIXTURE book on disk: top-N by
+    /// raw count, junk lines dropped, duplicate positions merged with counts
+    /// SUMMED (no human mass lost to the dedup), and the raw-count parser
+    /// (`load_opening_book_lines`) agrees with the sqrt-cumulative self-play
+    /// loader on line content.
+    #[test]
+    fn human_gate_starts_top_n_counts_and_dedup() {
+        let dir = std::env::temp_dir()
+            .join(format!("quoridor_hbook_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("human_fixture.jsonl");
+        let book = concat!(
+            "{\"moves\": [\"e2\", \"e8\", \"e3\", \"e7\", \"e4\", \"e6\"], \"count\": 18807}\n",
+            "{\"moves\": [\"e2\", \"e8\", \"e3\", \"e7\"], \"count\": 300}\n",
+            "{\"moves\": [\"e2\", \"e8\", \"e3\", \"e7\"], \"count\": 200}\n", // dup: counts sum
+            "{\"moves\": [\"e8\", \"nope\"], \"count\": 9999}\n",   // junk: 0 plies apply
+            "{\"moves\": [\"e2\", \"e8\"], \"count\": 50}\n",
+            "{\"moves\": [\"e2\", \"e8\", \"d3h\"], \"count\": 7}\n", // outside top-4 by count
+        );
+        std::fs::write(&path, book).expect("write fixture");
+
+        let lines = load_opening_book_lines(path.to_str().unwrap()).expect("load");
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0].1, 18807.0);
+
+        // top_n = 4 by count: mainline(18807), junk(9999), dup pair(300+200).
+        // The junk line drops at replay; the dup pair merges; e2e8(50) is IN
+        // the top-4 window (ranks: 18807, 9999, 300, 200 — 50 is 5th).
+        let starts = human_gate_starts(&lines, 4);
+        assert_eq!(starts.len(), 2, "junk dropped, dup merged");
+        assert_eq!(starts[0].1, 18807.0, "mainline count preserved");
+        assert_eq!(starts[1].1, 500.0, "transposition counts SUMMED (300+200)");
+        assert!(starts.iter().all(|(s, _)| !s.is_terminal()));
+
+        // Widening to the whole book pulls the remaining clean lines in.
+        let all = human_gate_starts(&lines, 100);
+        assert_eq!(all.len(), 4, "mainline, merged dup, e2e8, d3h line");
+
+        // Same parse feeds the self-play loader (sqrt-count cumulative).
+        let sp = load_opening_book(path.to_str().unwrap()).expect("load sp");
+        assert_eq!(sp.len(), 6, "self-play loader sees the same lines");
+        let expected_cum: f32 = lines.iter().map(|(_, c)| c.sqrt()).sum();
+        assert!((sp.last().unwrap().1 - expected_cum).abs() < 1e-3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Count-weighted scoring must match the external cert's arithmetic
+    /// (ka/ladder.py: per GAME, wsum += count * result, wtot += count) and an
+    /// empty/zero-weight rung must be `None`, never a healthy-looking 0.5.
+    #[test]
+    fn count_weighted_score_matches_ladder_arithmetic() {
+        // Mainline swept (2/2), line 2 split (1/2), line 3 lost (0/2).
+        let pairs = [(18807.0, 2.0), (514.0, 1.0), (499.0, 0.0)];
+        let want = (18807.0 * 1.0 + 514.0 * 0.5 + 499.0 * 0.0) / (18807.0 + 514.0 + 499.0);
+        let got = count_weighted_score(&pairs).expect("weighted");
+        assert!((got - want).abs() < 1e-12, "got {got}, want {want}");
+        // Sweep => 1.0 exactly; wipeout => 0.0 exactly.
+        assert_eq!(count_weighted_score(&[(10.0, 2.0)]), Some(1.0));
+        assert_eq!(count_weighted_score(&[(10.0, 0.0)]), Some(0.0));
+        // Empty / zero-weight rungs carry NO data.
+        assert_eq!(count_weighted_score(&[]), None);
+        assert_eq!(count_weighted_score(&[(0.0, 2.0)]), None);
+    }
+
+    /// Veto verdict: empty rung = HARD veto; below floor vetoes; at/above
+    /// floor passes. The floor comparison is strict `<` so a score exactly AT
+    /// the floor stands (mirrors the pool rung's `>= 0.45` semantics).
+    #[test]
+    fn human_rung_verdict_floors_and_empty_rung() {
+        assert!(human_rung_verdict(None, 40, 0.45).expect("empty").contains("hard veto"));
+        assert!(human_rung_verdict(Some(0.9), 0, 0.45).expect("0 games").contains("hard veto"));
+        let why = human_rung_verdict(Some(0.44), 40, 0.45).expect("below floor");
+        assert!(why.contains("floor"), "reason names the floor: {why}");
+        assert_eq!(human_rung_verdict(Some(0.45), 40, 0.45), None, "at floor passes");
+        assert_eq!(human_rung_verdict(Some(0.934), 40, 0.45), None);
+    }
+
+    // ===================================================================== //
+    // MCGS SELF-PLAY DRIVER (item G)
+    // ===================================================================== //
+
+    fn goal_biased_batch_mcgs(states: &[GameState]) -> Vec<(Vec<(usize, f32)>, f32)> {
+        states.iter().map(goal_biased).collect()
+    }
+
+
+    /// The graph driver must produce a well-formed game: it terminates, every
+    /// recorded sample carries a normalized policy over LEGAL actions, values
+    /// are assigned, and the aux heads are filled — the same contract the tree
+    /// driver's tests pin.
+    #[test]
+    fn mcgs_driver_plays_a_well_formed_game() {
+        let mut cfg = test_cfg(48, 160);
+        cfg.race_shortcut = true;
+        cfg.value_discount = 0.99;
+        let mut rng = Rng::new(0x6A5F_0001);
+        let out = play_self_play_game_mcgs(
+            GameState::start(),
+            &(goal_biased_batch_mcgs as fn(&[GameState]) -> Vec<(Vec<(usize, f32)>, f32)>),
+            &cfg,
+            crate::mcgs::McgsBatchedConfig::new(8),
+            &mut rng,
+        );
+        assert!(out.plies > 0 && out.plies <= cfg.move_cap);
+        assert!(!out.samples.is_empty(), "a full-search game must record samples");
+        assert!(matches!(out.result, GameResult::Win(_) | GameResult::CapGoalDistance { .. }));
+        for s in &out.samples {
+            let psum: f32 = s.policy.iter().sum();
+            assert!(
+                (psum - 1.0).abs() < 1e-4,
+                "policy must be normalized, got {psum}"
+            );
+            assert!(s.value.is_finite());
+            assert!(s.aux[0] >= 0.0 && s.aux[0] <= 1.0);
+            // Legality is guaranteed by construction (the target is built from
+            // root EDGE actions, which come from the evaluator's legal priors);
+            // what is worth pinning is that the row is a proper distribution
+            // with a sane, non-degenerate support.
+            let support = s.policy.iter().filter(|&&p| p > 0.0).count();
+            assert!(support >= 1 && support <= crate::MAX_MOVES, "support {support}");
+            assert!(s.policy.iter().all(|&p| (0.0..=1.0).contains(&p)));
+        }
+    }
+
+    /// GRAPH REUSE across plies must not corrupt the recorded targets: with
+    /// `tree_reuse` on, the persistent graph inherits root visits from earlier
+    /// plies, and item F's denominator must keep every policy row normalized
+    /// over that ply's own sims (a k/n_sims lattice), never over the inflated
+    /// accumulated total.
+    #[test]
+    fn mcgs_driver_reuse_keeps_targets_honest() {
+        let sims = 64u32;
+        let mut cfg = test_cfg(sims, 120);
+        cfg.tree_reuse = true;
+        cfg.use_root_noise = false; // isolate the denominator from noise effects
+        let mut rng = Rng::new(0x6A5F_0002);
+        let out = play_self_play_game_mcgs(
+            GameState::start(),
+            &(goal_biased_batch_mcgs as fn(&[GameState]) -> Vec<(Vec<(usize, f32)>, f32)>),
+            &cfg,
+            crate::mcgs::McgsBatchedConfig::new(8),
+            &mut rng,
+        );
+        assert!(out.samples.len() > 5);
+        for (i, s) in out.samples.iter().enumerate() {
+            let psum: f32 = s.policy.iter().sum();
+            assert!((psum - 1.0).abs() < 1e-4, "sample {i}: policy sum {psum}");
+            for (a, &p) in s.policy.iter().enumerate() {
+                if p == 0.0 {
+                    continue;
+                }
+                let num = p * sims as f32;
+                assert!(
+                    (num - num.round()).abs() < 1e-2,
+                    "sample {i} action {a}: weight {p} is not k/{sims} => the policy \
+                     denominator is inflated by graph reuse"
+                );
+            }
+        }
+    }
+
+    /// Determinism: no hidden rng or map-iteration-order dependence anywhere in
+    /// the graph driver — two runs from the same seed must be identical.
+    #[test]
+    fn mcgs_driver_is_deterministic() {
+        let run = || {
+            let mut cfg = test_cfg(48, 120);
+            cfg.tree_reuse = true;
+            cfg.forced_k = 2.0;
+            let mut rng = Rng::new(0x6A5F_0003);
+            play_self_play_game_mcgs(
+                GameState::start(),
+                &(goal_biased_batch_mcgs as fn(&[GameState]) -> Vec<(Vec<(usize, f32)>, f32)>),
+                &cfg,
+                crate::mcgs::McgsBatchedConfig::new(8),
+                &mut rng,
+            )
+        };
+        let a = run();
+        let b = run();
+        assert_eq!(a.plies, b.plies);
+        assert_eq!(a.samples.len(), b.samples.len());
+        for (x, y) in a.samples.iter().zip(&b.samples) {
+            assert_eq!(
+                x.policy.iter().map(|p| p.to_bits()).collect::<Vec<_>>(),
+                y.policy.iter().map(|p| p.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(x.value.to_bits(), y.value.to_bits());
+        }
+    }
+
+    /// PLAYOUT-CAP RANDOMIZATION: cheap moves steer the game but record no
+    /// sample, so samples must be strictly fewer than plies.
+    #[test]
+    fn mcgs_driver_playout_cap_records_only_full_moves() {
+        let mut cfg = test_cfg(48, 160);
+        cfg.full_search_prob = 0.25;
+        cfg.cheap_sims = 8;
+        let mut rng = Rng::new(0x6A5F_0004);
+        let out = play_self_play_game_mcgs(
+            GameState::start(),
+            &(goal_biased_batch_mcgs as fn(&[GameState]) -> Vec<(Vec<(usize, f32)>, f32)>),
+            &cfg,
+            crate::mcgs::McgsBatchedConfig::new(8),
+            &mut rng,
+        );
+        assert!(
+            (out.samples.len() as u32) < out.plies,
+            "playout-cap randomization must skip recording on cheap moves \
+             ({} samples for {} plies)",
+            out.samples.len(),
+            out.plies
+        );
+        assert!(!out.samples.is_empty());
     }
 }

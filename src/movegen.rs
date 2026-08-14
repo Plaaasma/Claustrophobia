@@ -27,8 +27,11 @@ impl MoveBuf {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+    /// Append a move. `pub(crate)` so `endgame.rs` can build a FILTERED buffer
+    /// (the type-level guard in `EndgameFilter` needs a real `MoveBuf`), while
+    /// external callers still get their move lists only from the generator.
     #[inline]
-    fn push(&mut self, m: Move) {
+    pub(crate) fn push(&mut self, m: Move) {
         debug_assert!(self.len < MAX_MOVES);
         // SAFETY: the legal-move count is bounded by MAX_MOVES (pawn <= 5 +
         // walls <= 128 = 133 < 144), so `self.len` never reaches MAX_MOVES here;
@@ -320,14 +323,127 @@ fn paths_ok(s: &GameState, hblock: u128, vblock: u128) -> bool {
         && reaches(s.pawn_bb(1), GOAL[1], hblock, vblock)
 }
 
+// ---------------------------------------------------------------------------
+// Opt [M2]: batch component-root resolution.
+//
+// `gen_wall_moves` runs ~102 cycle tests per call (mid-game), each chasing three
+// parent chains through `GameState::dsu_find`. That `find` MUST stay
+// non-mutating -- path compression would rewrite `parent` and break the exact
+// make/undo rollback that `Undo` performs -- so every one of those ~306 chain
+// walks is a fresh sequence of *dependent* L1 loads, and the loop is latency
+// bound rather than work bound.
+//
+// Resolving all 100 posts once into a flat table (on a PRIVATE copy, where path
+// compression is free because nothing rolls it back) converts each subsequent
+// test into three independent single loads out of a 100-byte array. Measured
+// mid-game (`mgprof` §3): wall generation 499 -> 293 ns/state, 1.70x, with the
+// emitted move list byte-identical and in identical order.
+//
+// Chain-depth data that motivates this (`mgprof` §1, mean depth per find):
+// opening 0.11, mid 0.21, late 0.58 -- shallow, but 306 dependent loads per call
+// still dominate, which is why flattening them wins even in the opening.
+// ---------------------------------------------------------------------------
+
+/// Resolve every post-lattice node to its component root, once.
+///
+/// Operates on a copy of the live `parent` array and path-compresses it freely;
+/// the caller's `GameState` is never touched, so the rollback invariant that
+/// forbids compression in [`GameState::dsu_find`] does not apply here.
+///
+/// Deliberately uses checked indexing: `root` values are post ids (`< 100`) by
+/// the same invariant `parent` maintains, but they are `u8`s the compiler cannot
+/// range-prove, and the measured cost *with* bounds checks is already only
+/// ~45-56 ns/call -- not worth an `unsafe` block.
+#[inline]
+fn build_roots(s: &GameState) -> [u8; 100] {
+    let mut root = s.parent;
+    for i in 0..100usize {
+        let x0 = root[i];
+        let px = root[x0 as usize];
+        if px == x0 {
+            continue; // already at depth <= 1: nothing to flatten
+        }
+        // Walk to the root...
+        let mut y = px;
+        while root[y as usize] != y {
+            y = root[y as usize];
+        }
+        root[i] = y;
+        // ...then flatten the traversed path so later posts resolve in one hop.
+        let mut x = x0;
+        while root[x as usize] != y {
+            let nx = root[x as usize];
+            root[x as usize] = y;
+            x = nx;
+        }
+    }
+    root
+}
+
+/// [`GameState::dsu_closes_cycle`] against a prebuilt root table. Same predicate:
+/// adding a wall through posts `[A,M,B]` can only disconnect the board if it
+/// closes a cycle, i.e. >=2 of the 3 posts already share a component.
+#[inline]
+fn closes_cycle_roots(root: &[u8; 100], q: [u8; 3]) -> bool {
+    let a = root[q[0] as usize];
+    let m = root[q[1] as usize];
+    let b = root[q[2] as usize];
+    a == m || m == b || a == b
+}
+
+/// Bitsets of the slots at which a wall is FULLY legal (geometry + both pawns
+/// still reach their goals), `(horizontal, vertical)`.
+///
+/// **Reserve-independent**: this ignores `walls_left` entirely, so it answers
+/// "could a wall legally go here" rather than "may the side to move place one".
+/// That is exactly the question `encode`'s legality planes ask (they probe with a
+/// forced reserve of 1), and it is the batch form of [`is_wall_path_legal`] —
+/// one root-table build amortised over all 128 candidate slots instead of a DSU
+/// chain walk per slot.
+///
+/// Requires the same live-DSU consistency as [`generate_all_moves`] (see
+/// [`is_wall_path_legal`]).
+pub fn legal_wall_masks(s: &GameState) -> (u64, u64) {
+    let root = build_roots(s);
+    let mut out_h = 0u64;
+    let mut mh = legal_h_mask(s.wall_h, s.wall_v);
+    while mh != 0 {
+        let slot = mh.trailing_zeros() as usize;
+        mh &= mh - 1;
+        // SAFETY: `slot` is `trailing_zeros` of a nonzero u64, so 0..=63;
+        // H_POST_IDS and HMASK both have length 64.
+        let (q, hmask) = unsafe { (*H_POST_IDS.get_unchecked(slot), *HMASK.get_unchecked(slot)) };
+        if closes_cycle_roots(&root, q) && !paths_ok(s, s.hblock | hmask, s.vblock) {
+            continue;
+        }
+        out_h |= 1u64 << slot;
+    }
+    let mut out_v = 0u64;
+    let mut mv = legal_v_mask(s.wall_h, s.wall_v);
+    while mv != 0 {
+        let slot = mv.trailing_zeros() as usize;
+        mv &= mv - 1;
+        // SAFETY: as above; V_POST_IDS and VMASK both have length 64.
+        let (q, vmask) = unsafe { (*V_POST_IDS.get_unchecked(slot), *VMASK.get_unchecked(slot)) };
+        if closes_cycle_roots(&root, q) && !paths_ok(s, s.hblock, s.vblock | vmask) {
+            continue;
+        }
+        out_v |= 1u64 << slot;
+    }
+    (out_h, out_v)
+}
+
 /// Generate legal wall placements for the side to move into `out`.
 fn gen_wall_moves(s: &GameState, out: &mut MoveBuf) {
     if s.walls_left[s.side as usize] == 0 {
         return;
     }
-    // Opt [6]: query the incrementally-maintained live DSU carried by `s` instead
-    // of rebuilding one from BASE_PARENT each call. `dsu_closes_cycle` uses a
-    // non-mutating `find`, so these many queries never perturb the rollback state.
+    // Opt [6]: the cycle test is answered from the incrementally-maintained live
+    // DSU carried by `s`, never a rebuild from BASE_PARENT.
+    // Opt [M2]: ...and its ~306 dependent chain walks are collapsed into one
+    // root-table build. `build_roots` copies `parent`, so the live DSU (and the
+    // rollback invariant) is untouched.
+    let root = build_roots(s);
 
     // Horizontal walls: iterate only the geometrically-legal slots (set bits of
     // the precomputed mask), in ascending slot order via trailing_zeros.
@@ -340,7 +456,7 @@ fn gen_wall_moves(s: &GameState, out: &mut MoveBuf) {
         // H_POST_IDS and HMASK both have length 64.
         let (q, hmask) =
             unsafe { (*H_POST_IDS.get_unchecked(slot), *HMASK.get_unchecked(slot)) };
-        if s.dsu_closes_cycle(q) && !paths_ok(s, s.hblock | hmask, s.vblock) {
+        if closes_cycle_roots(&root, q) && !paths_ok(s, s.hblock | hmask, s.vblock) {
             continue;
         }
         out.push(Move::wall(slot as u8, true));
@@ -355,7 +471,7 @@ fn gen_wall_moves(s: &GameState, out: &mut MoveBuf) {
         // V_POST_IDS and VMASK both have length 64.
         let (q, vmask) =
             unsafe { (*V_POST_IDS.get_unchecked(slot), *VMASK.get_unchecked(slot)) };
-        if s.dsu_closes_cycle(q) && !paths_ok(s, s.hblock, s.vblock | vmask) {
+        if closes_cycle_roots(&root, q) && !paths_ok(s, s.hblock, s.vblock | vmask) {
             continue;
         }
         out.push(Move::wall(slot as u8, false));
@@ -381,6 +497,19 @@ pub fn generate_all_moves(s: &GameState, out: &mut MoveBuf) {
     out.clear();
     gen_pawn_moves(s, out);
     gen_wall_moves(s, out);
+}
+
+/// Generate ONLY the legal pawn moves (identical set to the pawn prefix of
+/// [`generate_all_moves`], with none of the wall work). Clears `out` first.
+///
+/// The endgame rules in `crate::endgame` are advertised as "one bitmask test",
+/// which they only are if they never trigger the wall generator's DSU build and
+/// flood-fills — those rules are legal at `walls_left[mover] > 0`, where
+/// `generate_all_moves` would be orders of magnitude more expensive.
+#[inline]
+pub fn generate_pawn_moves(s: &GameState, out: &mut MoveBuf) {
+    out.clear();
+    gen_pawn_moves(s, out);
 }
 
 /// Generate all *pseudo-legal* wall placements (geometry only) into `out`: every
@@ -422,11 +551,66 @@ pub fn generate_pseudo(s: &GameState, out: &mut MoveBuf) {
 }
 
 /// Path-legality of a single move. Pawn moves are always path-legal (`true`). For
-/// a wall move, apply its candidate edge bits and confirm both pawns still reach
-/// their goals. This is exactly the flood test the fully-legal generator performs,
-/// isolated to one move so a pseudo-legal search pays it lazily.
+/// a wall move: a wall can disconnect the board only if adding its two unit edges
+/// closes a cycle in the obstacle graph, so consult the live union-find first and
+/// flood only when it says a cycle forms.
+///
+/// Opt [M1]. This is the same shortcut [`gen_wall_moves`] has always used, which
+/// `is_wall_path_legal` was missing — and it is the difference between an
+/// unconditional 2-pawn flood on *every* candidate and one on the ~0.2% (opening)
+/// / ~2.3% (mid) / ~23% (late) that can actually cut something. `encode`'s
+/// legality planes call this once per geometrically-legal slot (~102 per state),
+/// so it turned ~204 flood-fills per encoded position into ~4.6. Measured over
+/// that exact call pattern (`mgprof` §3): **10.9x / 6.3x / 2.6x**
+/// (opening / mid / late), verdict-identical on every state tested.
+///
+/// # Precondition
+///
+/// `s`'s incremental DSU (`parent`/`rank`) must be consistent with
+/// `s.wall_h`/`s.wall_v` — i.e. the state was built through `make_move` /
+/// `setup_wall` / `GameState::start`, never by writing the wall fields directly.
+/// This is the same precondition [`generate_all_moves`] has carried since opt [6];
+/// any state that generator accepts is valid here. [`is_wall_path_legal_flood`] is
+/// the DSU-independent reference if you need one.
+///
+/// The base position must additionally be path-legal itself (both pawns still
+/// reach their goals): from an already-sealed base the shortcut and the
+/// exhaustive flood diverge one-directionally (the shortcut is never stricter
+/// than the flood). Unreachable through legal play — `make_move` cannot
+/// produce a sealed position.
 #[inline]
 pub fn is_wall_path_legal(s: &GameState, mv: Move) -> bool {
+    if !mv.is_wall() {
+        return true;
+    }
+    let slot = mv.slot();
+    debug_assert!(slot < 64);
+    // SAFETY (both arms): `slot` = `mv.slot()` = (raw & 0x3F) < 64; HMASK, VMASK,
+    // H_POST_IDS and V_POST_IDS all have length 64.
+    if mv.horiz() {
+        let q = unsafe { *H_POST_IDS.get_unchecked(slot) };
+        if !s.dsu_closes_cycle(q) {
+            return true; // forest edge: provably cannot enclose a region
+        }
+        let hmask = unsafe { *HMASK.get_unchecked(slot) };
+        paths_ok(s, s.hblock | hmask, s.vblock)
+    } else {
+        let q = unsafe { *V_POST_IDS.get_unchecked(slot) };
+        if !s.dsu_closes_cycle(q) {
+            return true;
+        }
+        let vmask = unsafe { *VMASK.get_unchecked(slot) };
+        paths_ok(s, s.hblock, s.vblock | vmask)
+    }
+}
+
+/// [`is_wall_path_legal`] with NO union-find shortcut: always runs the two
+/// flood-fills. Slower by construction, but it reads nothing except the pawn
+/// positions and the edge boards, so it is valid on a state whose DSU is stale or
+/// absent — and it is the independent oracle the differential tests check the
+/// shortcut against.
+#[inline]
+pub fn is_wall_path_legal_flood(s: &GameState, mv: Move) -> bool {
     if !mv.is_wall() {
         return true;
     }

@@ -26,6 +26,15 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(sm121_engine)");
     println!("cargo:rustc-check-cfg=cfg(trt_engine)");
 
+    // BUILD PROVENANCE (data_audit S3/S7): QUORIDOR_BUILD_SHA = short git HEAD,
+    // stamped into shard manifests by `write_samples_stamped` so a shard can be
+    // traced to the binary that produced it. MUST run before the `nn` gate
+    // below — the std-only build compiles sample.rs too and `env!` would fail
+    // unset. Spark boxes are scp-synced (no .git): fall back to "unknown"
+    // rather than erroring, and only watch .git files that exist (a
+    // rerun-if-changed on a missing path would force a rebuild every run).
+    emit_build_sha();
+
     // DEFAULT (no nn) -> exit immediately: zero effect on the std-only build.
     if std::env::var_os("CARGO_FEATURE_NN").is_none() {
         return;
@@ -106,6 +115,38 @@ fn main() {
         }
         _ => {}
     }
+}
+
+/// Emit `QUORIDOR_BUILD_SHA` (short git HEAD, else "unknown") for the label-
+/// convention manifest stamp. Best-effort by design: provenance must never
+/// break a build (spark boxes have no .git; CI-less rebuilds mid-edit are
+/// stamped with the sha they started from — the stamp is a tracer, not a seal).
+fn emit_build_sha() {
+    // Re-stamp when HEAD moves: watch .git/HEAD and, when HEAD is a symbolic
+    // ref, the branch file it points at — but ONLY files that exist (cargo
+    // treats a missing rerun-if-changed path as "always rerun", which would
+    // force a per-build recompile on the scp-synced spark boxes).
+    let head = PathBuf::from(".git/HEAD");
+    if head.exists() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
+        if let Ok(s) = std::fs::read_to_string(&head) {
+            if let Some(r) = s.trim().strip_prefix("ref: ") {
+                let branch = PathBuf::from(".git").join(r.trim());
+                if branch.exists() {
+                    println!("cargo:rerun-if-changed={}", branch.display());
+                }
+            }
+        }
+    }
+    let sha = Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    println!("cargo:rustc-env=QUORIDOR_BUILD_SHA={sha}");
 }
 
 fn libtorch_lib_dir() -> Option<PathBuf> {

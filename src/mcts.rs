@@ -317,6 +317,59 @@ impl Tree {
         }
         (best_action, best_child)
     }
+
+    /// [`Self::select_child_cached_fpu`] restricted to a root candidate mask
+    /// (the Gumbel phase-restriction path). `fpu = NaN` reproduces the legacy
+    /// bare-PUCT scoring (unvisited Q=0) EXACTLY — the arming switch for the
+    /// FPU repair lives at the call site (`QUORIDOR_ROOT_FPU_FIX`), not here.
+    ///
+    /// Root-restricted FPU defect (elo_brainstorm verdict, S6a): the mask
+    /// branch scored unvisited candidates with bare `puct_score` (Q=0,
+    /// optimistic vs a losing parent) while every other selection point
+    /// applied the parent-relative FPU reduction — the same pathology that
+    /// made bot@1-sim beat bot@8-sims before webserve pinned fpu_reduction.
+    pub(crate) fn select_child_cached_fpu_masked(
+        &self,
+        node_id: u32,
+        c_puct: f64,
+        fpu: f32,
+        mask: &[bool],
+    ) -> (usize, u32) {
+        let node = self.node(node_id);
+        let sqrt_total = (node.child_total as f64 + EPS).sqrt();
+        let fpu_q = if fpu.is_nan() || node.visit_count == 0 {
+            f64::NAN
+        } else {
+            -(node.value_sum / node.visit_count as f64) - fpu as f64
+        };
+        let mut best: Option<(usize, u32, f64)> = None;
+        for &(action, cid) in &node.children {
+            if !mask.get(action).copied().unwrap_or(false) {
+                continue;
+            }
+            let c = self.node(cid);
+            let s = if c.visit_count == 0 && !fpu_q.is_nan() {
+                fpu_q + c_puct * c.prior as f64 * sqrt_total
+            } else {
+                puct_score(c.prior, c.visit_count, c.value_sum, sqrt_total, c_puct)
+            };
+            if best.map_or(true, |(_, _, bs)| s > bs) {
+                best = Some((action, cid, s));
+            }
+        }
+        let (a, cid, _) = best.expect("root restriction excluded every child");
+        (a, cid)
+    }
+}
+
+/// `QUORIDOR_ROOT_FPU_FIX=1` arms the FPU repair on the root-restricted
+/// (Gumbel mask) selection branch. Read once per process; default OFF —
+/// byte-identical to the legacy bare-PUCT scoring.
+pub(crate) fn root_fpu_fix_armed() -> bool {
+    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARMED.get_or_init(|| {
+        std::env::var("QUORIDOR_ROOT_FPU_FIX").map_or(false, |v| v == "1")
+    })
 }
 
 /// Maps a NON-TERMINAL [`GameState`] to AlphaZero's `(policy, value)`: priors
@@ -352,9 +405,12 @@ pub(crate) trait SearchState: Copy {
     fn advance(&self, action: usize) -> Self;
     /// OPTIONAL transposition key: a value uniquely identifying this state for
     /// NN-eval caching (`None` = never cache). Distinct states MUST map to
-    /// distinct keys (the cache trusts equality).
+    /// distinct keys (the cache trusts equality). Three lanes because Quoridor
+    /// needs 128 bits for the wall boards alone — the old u128 XOR-fold had
+    /// guaranteed sibling collisions (H-wall at bit (j+31)%64 aliased V-wall
+    /// at bit j).
     #[allow(unused)]
-    fn tt_key(&self) -> Option<u128> {
+    fn tt_key(&self) -> Option<(u64, u64, u64)> {
         None
     }
     /// OPTIONAL solver hook: an EXACT value for this NON-terminal state in the
@@ -362,6 +418,15 @@ pub(crate) trait SearchState: Copy {
     /// (default) = unknown; the search then evaluates with the net as usual.
     #[allow(unused)]
     fn solver_value(&self) -> Option<f32> {
+        None
+    }
+    /// OPTIONAL root-action restriction: a mask over action indices that root
+    /// selection is confined to (descents below the root are unaffected).
+    /// `None` (default) = unrestricted. Used by the certified endgame move
+    /// filter (`endgame::root_filter_mask`, `QUORIDOR_ENDGAME_FILTER=1`), which
+    /// is off by default, so every existing search is byte-identical.
+    #[allow(unused)]
+    fn root_restriction(&self) -> Option<Vec<bool>> {
         None
     }
     /// Game outcome in `[-1, 1]` from the side-to-move perspective. Only valid
@@ -407,21 +472,33 @@ impl SearchState for GameState {
     fn solver_value(&self) -> Option<f32> {
         // Mate-in-1 for the mover: exact +1 without an NN eval. (Deeper proofs
         // — race/forced-mate — stay root-level; they are too slow per leaf.)
-        crate::instant_win_move(self).map(|_| 1.0)
+        if let Some(v) = crate::instant_win_move(self).map(|_| 1.0) {
+            return Some(v);
+        }
+        // Certified-endgame extensions (opt-in via QUORIDOR_ORACLE /
+        // QUORIDOR_SOLVE_KMAX; inert by default — see solve.rs): exact ±1 for
+        // hands-empty positions (memoized retrograde oracle) and proven
+        // low-wall positions (bounded full-width proof search).
+        crate::solve::leaf_exact_value(self)
     }
 
     #[inline]
-    fn tt_key(&self) -> Option<u128> {
-        // Full state identity: wall boards fold with pawns/side/reserves.
-        // wall_h/wall_v are 64-bit lanes; pack pawns+side+reserves into the
-        // remaining bits of a 128-bit key mixed to avoid lane collisions.
-        let lo = self.wall_h ^ (self.wall_v).rotate_left(31);
-        let hi = (self.pawn[0] as u64)
+    fn root_restriction(&self) -> Option<Vec<bool>> {
+        // Certified endgame move filter (opt-in via QUORIDOR_ENDGAME_FILTER;
+        // inert by default — see endgame.rs). Hands-(0,0) roots only.
+        crate::endgame::root_filter_mask(self)
+    }
+
+    #[inline]
+    fn tt_key(&self) -> Option<(u64, u64, u64)> {
+        // Full EXACT state identity, no folding: each wall board keeps its own
+        // 64-bit lane, pawns/side/reserves pack into the third.
+        let rest = (self.pawn[0] as u64)
             | ((self.pawn[1] as u64) << 8)
             | ((self.side as u64) << 16)
             | ((self.walls_left[0] as u64) << 24)
             | ((self.walls_left[1] as u64) << 32);
-        Some(((hi as u128) << 64) | lo as u128)
+        Some((self.wall_h, self.wall_v, rest))
     }
 }
 
@@ -1714,6 +1791,27 @@ where
         apply_root_noise(&mut tree, root_id, noise, rng);
     }
 
+    // --- Endgame move filter, ROOT ONLY (engine sprint item C) -------------- //
+    // `root_restriction` returns `None` unless QUORIDOR_ENDGAME_FILTER=1 AND the
+    // root is a hands-empty position the filter actually prunes, so the default
+    // path is byte-identical. A caller-supplied mask (the Gumbel controller)
+    // always wins. The derived mask is dropped unless it keeps at least one root
+    // child, which is what keeps the "root restriction excluded every child"
+    // panic below unreachable. NOTE: only this batched path is hooked; the
+    // legacy sequential `run_mcts` is not, so the sequential/batched identity
+    // gates hold as written whenever the flag is off (i.e. always by default).
+    let derived_mask: Option<Vec<bool>> = if root_allowed.is_none() {
+        root_state.root_restriction().filter(|m| {
+            tree.node(root_id)
+                .children
+                .iter()
+                .any(|&(a, _)| m.get(a).copied().unwrap_or(false))
+        })
+    } else {
+        None
+    };
+    let root_allowed = root_allowed.or(derived_mask.as_deref());
+
     // Wave-local buffers (reused across waves where cheap to do so).
     let mut pending: Vec<bool> = Vec::new();
     let mut pending_list: Vec<u32> = Vec::new();
@@ -1722,10 +1820,10 @@ where
     let mut leaf_states: Vec<S> = Vec::new();
     let mut collisions: Vec<(Vec<u32>, u32)> = Vec::new();
     // Transposition eval cache (per search; see BatchedConfig::eval_tt).
-    let mut tt: std::collections::HashMap<u128, (Vec<(usize, f32)>, f32)> =
+    let mut tt: std::collections::HashMap<(u64, u64, u64), (Vec<(usize, f32)>, f32)> =
         std::collections::HashMap::new();
     let mut tt_hits: Vec<(Vec<u32>, u32, (Vec<(usize, f32)>, f32))> = Vec::new();
-    let mut leaf_keys: Vec<Option<u128>> = Vec::new();
+    let mut leaf_keys: Vec<Option<(u64, u64, u64)>> = Vec::new();
 
     let mut done: u32 = 0;
     while done < n_simulations {
@@ -1806,30 +1904,15 @@ where
                     Some(f) => f,
                     None => match (node_id == root_id, root_allowed) {
                         // Gumbel phase restriction: PUCT among the allowed
-                        // root candidates only.
+                        // root candidates only. FPU repair (S6a) behind
+                        // QUORIDOR_ROOT_FPU_FIX; NaN = legacy bare PUCT.
                         (true, Some(mask)) => {
-                            let node = tree.node(root_id);
-                            let sqrt_total = (node.child_total as f64 + EPS).sqrt();
-                            let mut best: Option<(usize, u32, f64)> = None;
-                            for &(a, cid) in &node.children {
-                                if !mask.get(a).copied().unwrap_or(false) {
-                                    continue;
-                                }
-                                let c = tree.node(cid);
-                                let s = puct_score(
-                                    c.prior,
-                                    c.visit_count,
-                                    c.value_sum,
-                                    sqrt_total,
-                                    c_puct,
-                                );
-                                if best.map_or(true, |(_, _, bs)| s > bs) {
-                                    best = Some((a, cid, s));
-                                }
-                            }
-                            let (a, cid, _) =
-                                best.expect("root restriction excluded every child");
-                            (a, cid)
+                            let fpu = if root_fpu_fix_armed() {
+                                cfg.fpu_reduction
+                            } else {
+                                f32::NAN
+                            };
+                            tree.select_child_cached_fpu_masked(root_id, c_puct, fpu, mask)
                         }
                         _ => tree.select_child_cached_fpu(node_id, c_puct, cfg.fpu_reduction),
                     },
@@ -2050,6 +2133,44 @@ mod tests {
         let q = if n > 0 { w / n as f64 } else { 0.0 };
         let u = c_puct * prior as f64 * (total as f64 + EPS).sqrt() / (1.0 + n as f64);
         q + u
+    }
+
+    // --- 0. Root-restricted FPU repair (S6a, QUORIDOR_ROOT_FPU_FIX) -------- //
+    /// fpu = NaN must reproduce the legacy bare-PUCT masked selection EXACTLY
+    /// (the default-off contract), and an armed fpu must apply the
+    /// parent-relative reduction to unvisited candidates (flipping selection
+    /// away from the optimistic Q=0 pathology). Mask exclusion holds in both.
+    #[test]
+    fn masked_fpu_nan_is_legacy_and_armed_flips() {
+        // Winning parent (avg +0.6): legacy scores the unvisited candidate at
+        // Q=0 (too attractive); FPU starts it at -(0.6) - 0.2 = -0.8.
+        let (mut tree, root) = node_with_children(&[
+            (0, 0.2, 3, 2.4),  // visited: Q = 0.8
+            (2, 0.5, 0, 0.0),  // unvisited, in mask
+            (7, 0.99, 0, 0.0), // unvisited, EXCLUDED by mask
+        ]);
+        tree.nodes[root as usize].visit_count = 10;
+        tree.nodes[root as usize].value_sum = 6.0;
+        tree.nodes[root as usize].child_total = 3;
+        let mut mask = vec![false; ACTION_COUNT];
+        mask[0] = true;
+        mask[2] = true;
+
+        // Legacy reference: bare puct_score argmax over the masked children.
+        let sqrt_total = (3.0f64 + EPS).sqrt();
+        let s_visited = puct_score(0.2, 3, 2.4, sqrt_total, 2.0);
+        let s_unvisited = puct_score(0.5, 0, 0.0, sqrt_total, 2.0);
+        assert!(s_unvisited > s_visited, "test setup: legacy must favor unvisited");
+
+        let (a_nan, _) = tree.select_child_cached_fpu_masked(root, 2.0, f32::NAN, &mask);
+        assert_eq!(a_nan, 2, "NaN fpu = legacy bare PUCT (picks optimistic unvisited)");
+
+        let (a_fix, _) = tree.select_child_cached_fpu_masked(root, 2.0, 0.2, &mask);
+        assert_eq!(a_fix, 0, "armed fpu demotes unvisited vs winning parent");
+
+        // Mask exclusion: action 7 (highest prior) never selected either way.
+        assert_ne!(a_nan, 7);
+        assert_ne!(a_fix, 7);
     }
 
     // --- 1. Hand-crafted exact winner ------------------------------------- //
@@ -2872,14 +2993,39 @@ mod tests {
     /// The TT must return an IDENTICAL search result (visits, argmax — cached
     /// evals equal fresh ones for identical states) while spending fewer
     /// evaluator calls on transposing positions.
+    /// Two distinct wall configurations that COLLIDED under the old u128
+    /// XOR-fold (H-wall at bit (j+31)%64 aliased V-wall at bit j) must map to
+    /// distinct keys. This test FAILS on the pre-2026-08 fold.
+    #[test]
+    fn tt_key_no_wall_lane_collision() {
+        let mut a = GameState::start();
+        let mut b = GameState::start();
+        a.wall_h = 1u64 << 31; // H-wall in slot 31
+        b.wall_v = 1u64 << 0; // V-wall in slot 0: old fold rotl(1,31) == 1<<31
+        assert_ne!(a.tt_key(), b.tt_key(), "wall lanes must not alias");
+    }
+
     #[test]
     fn eval_tt_identical_result_fewer_evals() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let start = GameState::start();
         let calls = AtomicUsize::new(0);
+        // POSITION-DEPENDENT evaluator: a uniform eval would mask key
+        // collisions (any wrong cache hit still returns the right value).
         let counting = |ss: &[GameState]| -> Vec<(Vec<(usize, f32)>, f32)> {
             calls.fetch_add(ss.len(), Ordering::Relaxed);
-            gs_batch_eval(ss)
+            ss.iter()
+                .map(|s| {
+                    let (priors, _) = &gs_batch_eval(std::slice::from_ref(s))[0];
+                    let h = s
+                        .wall_h
+                        .wrapping_mul(0x9e3779b97f4a7c15)
+                        .wrapping_add(s.wall_v)
+                        .wrapping_add(s.pawn[0] as u64);
+                    let v = ((h >> 40) as f32 / 16_777_216.0) - 0.5; // [-0.5, 0.5)
+                    (priors.clone(), v)
+                })
+                .collect()
         };
         let plain = run_mcts_batched(start, &counting, 500, 1.5, BatchedConfig::new(8));
         let plain_calls = calls.swap(0, Ordering::Relaxed);

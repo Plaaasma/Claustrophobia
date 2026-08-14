@@ -17,8 +17,16 @@ use quoridor::nn::TchEvaluator;
 use quoridor::{generate_all_moves, GameState, MoveBuf};
 use tch::Device;
 
-const MODEL: &str = "python/artifacts/model.pt";
+const MODEL_DEFAULT: &str = "python/artifacts/model.pt";
 const BATCHES: &[usize] = &[1, 8, 64, 256, 1024];
+
+/// `QUORIDOR_MODEL` overrides the benched TorchScript file — the default
+/// artifact is the SMALL export (16 MB) and reads ~6x faster than a production
+/// 20x256 champion (102 MB); ceilings quoted for capacity planning must come
+/// from the net that actually serves.
+fn model_path() -> String {
+    std::env::var("QUORIDOR_MODEL").unwrap_or_else(|_| MODEL_DEFAULT.to_string())
+}
 
 /// Tiny deterministic xorshift so the benchmark positions vary without rand.
 struct Rng(u64);
@@ -60,7 +68,7 @@ fn make_positions(n: usize) -> Vec<GameState> {
 
 /// Construct an evaluator with an explicit device + dtype (no env mutation).
 fn build(device: Device, half: bool) -> TchEvaluator {
-    TchEvaluator::with_config(MODEL, device, half).expect("load model.pt")
+    TchEvaluator::with_config(&model_path(), device, half).expect("load model")
 }
 
 /// Median of repeated timed runs of `evaluate_batch`, returning positions/sec
@@ -124,8 +132,9 @@ fn gpu_name() -> String {
 }
 
 fn main() {
-    if !std::path::Path::new(MODEL).exists() {
-        eprintln!("missing {MODEL}; run `python python/export_torchscript.py` first");
+    let model = model_path();
+    if !std::path::Path::new(&model).exists() {
+        eprintln!("missing {model}; run `python python/export_torchscript.py` first");
         std::process::exit(1);
     }
 

@@ -40,9 +40,13 @@ class TrtInferenceWrapper(nn.Module):
     def __init__(self, net_half):
         super().__init__()
         self.net = net_half
+        # QUORIDOR_EXPORT_FP32=1 keeps the trunk fp32 (no in-graph half cast) —
+        # the INT8 quantizer needs a cast-free base graph (QDQ around the fp16
+        # Casts broke the value head: gate read value_mae 0.52).
+        self.fp32 = False
 
     def forward(self, x, mask):
-        p, v, _aux = self.net(x.half())
+        p, v, _aux = self.net(x if self.fp32 else x.half())
         p = p.float() - mask * 1e9  # mask: 1.0 == illegal -> -1e9 -> softmax 0
         return torch.softmax(p, dim=1), v.float().reshape(-1)
 
@@ -77,7 +81,11 @@ def main():
     assert dp < 1e-4 and dv < 1e-4, "eager rebuild does not match champion"
 
     actions = p_j.shape[1]
-    wrapper = TrtInferenceWrapper(net.half()).eval()
+    import os
+    fp32 = os.environ.get("QUORIDOR_EXPORT_FP32") == "1"
+    wrapper = TrtInferenceWrapper(net if fp32 else net.half()).eval()
+    if fp32:
+        wrapper.fp32 = True
     mask = torch.zeros(2, actions)
 
     torch.onnx.export(

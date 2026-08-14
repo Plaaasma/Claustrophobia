@@ -174,6 +174,13 @@ class WandbBridge:
         "train_epoch": "_on_train_epoch",
         "eval_game": "_on_eval_game",
         "eval_match": "_on_eval_match",
+        # The anchor pool is the ONLY thing that decides promotions in prod11
+        # (35 of 41 evals cleared the main gate and every one was vetoed), and
+        # it was entirely absent from _DISPATCH: every pool_veto was printed to
+        # stderr as an "unknown event type" and dropped. The dashboard showed
+        # eval/win_rate >= threshold with eval/promoted flat at 0 and no reason.
+        "pool_rung": "_on_pool_rung",
+        "pool_veto": "_on_pool_veto",
         "promotion": "_on_promotion",
         "iter": "_on_iter",
         "run_summary": "_on_run_summary",
@@ -381,6 +388,15 @@ class WandbBridge:
         _add(log, "eval/score", ev.get("challenger_score"))
         _add(log, "eval/decisive_rate", ev.get("decisive_rate"))
         log["eval/promoted"] = 1.0 if ev.get("promoted") else 0.0
+        # win_rate_se is the SE of THIS match measured from its own pentanomial,
+        # not sqrt(0.25/n). Chart it as the error band on eval/win_rate: the
+        # colour-swapped CRN pairing makes the true SE ~0.037 at 100 games, not
+        # the 0.050 the config comments assume.
+        _add(log, "eval/win_rate_se", ev.get("win_rate_se"))
+        # 1 => the SPRT stopped early, so win_rate/elo_diff are computed on a
+        # TRUNCATED sample and are biased outward in the direction of the
+        # crossing. Never average elo_diff over a set filtered by the verdict.
+        log["eval/sprt_early"] = 1.0 if ev.get("sprt_early") else 0.0
         _add(log, "eval/wr_by_color_p0", ev.get("wr_by_color_p0"))
         _add(log, "eval/wr_by_color_p1", ev.get("wr_by_color_p1"))
         _add(log, "sys/eval_secs", ev.get("eval_secs"))
@@ -406,6 +422,43 @@ class WandbBridge:
                 self.run.summary["eval/last_reason"] = ev["reason"]
             except Exception:  # pragma: no cover - defensive
                 pass
+        return False
+
+    def _on_pool_rung(self, ev: dict) -> bool:
+        """One anchor-pool rung reading, WITH its measured standard error.
+
+        The rung win-rate is charted per anchor so the pool stops being a single
+        opaque aggregate. ``win_rate_se`` comes from the rung's own pentanomial;
+        on prod11 the per-rung measurement noise ranged 0.046 to 0.122 across
+        anchors (N_eff 56 down to 5 of 100 games), which is why the raw 0.45
+        floor behaved like a coin flip on the noisy rungs.
+        """
+        self._ensure_init()
+        anchor = str(ev.get("anchor", "?")).rsplit("/", 1)[-1].removesuffix(".pt")
+        log: dict[str, Any] = {}
+        _add(log, "iter/step", ev.get("iter"))
+        _add(log, f"pool/{anchor}/win_rate", ev.get("win_rate"))
+        _add(log, f"pool/{anchor}/win_rate_se", ev.get("win_rate_se"))
+        _add(log, f"pool/{anchor}/n_games", ev.get("n_games"))
+        # Pair-outcome spread: a rung whose pairs all land in one bin is one
+        # game replayed N times, not N games.
+        decisive = (ev.get("penta_ll", 0) + ev.get("penta_ld", 0)
+                    + ev.get("penta_wd", 0) + ev.get("penta_ww", 0))
+        pairs = decisive + ev.get("penta_mid", 0)
+        if pairs:
+            log[f"pool/{anchor}/decisive_pair_rate"] = decisive / pairs
+        self._emit(log)
+        return False
+
+    def _on_pool_veto(self, ev: dict) -> bool:
+        """Aggregate anchor-pool veto — the actual promotion decision in prod11."""
+        self._ensure_init()
+        log: dict[str, Any] = {}
+        _add(log, "iter/step", ev.get("iter"))
+        _add(log, "pool/anchor_win_rate", ev.get("anchor_win_rate"))
+        _add(log, "pool/anchor_games", ev.get("anchor_games"))
+        log["pool/veto"] = 1.0
+        self._emit(log)
         return False
 
     def _on_promotion(self, ev: dict) -> bool:

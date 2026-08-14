@@ -10,3 +10,4 @@ runs/prod*/
 runs/farm/
 runs/corpus*/
 node_modules/
+python/artifacts/

@@ -42,7 +42,8 @@ use crossbeam_channel::{bounded, unbounded, RecvTimeoutError, Sender};
 use crate::mcts::{run_mcts, run_mcts_batched, BatchEvaluator, BatchedConfig, Evaluator};
 use crate::nn::TchEvaluator;
 use crate::{
-    index_to_move, play_self_play_game, play_self_play_game_batched, random_state, GameConfig,
+    gumbel_targets_m, index_to_move, mcgs_driver_armed, play_self_play_game,
+    play_self_play_game_batched, play_self_play_game_mcgs, random_state, GameConfig,
     GameOutcome, GameState, Rng,
 };
 
@@ -64,6 +65,9 @@ pub enum AnyEvaluator {
     /// The TensorRT inference backend (docs/trt_probe.md — ~7x forward on GB10).
     #[cfg(all(feature = "nn-trt", target_os = "linux", trt_engine))]
     Trt(crate::nn_trt::TrtEvaluator),
+    /// The ONNX Runtime backend (CUDA EP; the Windows counterpart to TRT).
+    #[cfg(feature = "nn-ort")]
+    Ort(crate::nn_ort::OrtEvaluator),
 }
 
 impl AnyEvaluator {
@@ -75,6 +79,8 @@ impl AnyEvaluator {
             AnyEvaluator::Sm121(e) => e.b_max(),
             #[cfg(all(feature = "nn-trt", target_os = "linux", trt_engine))]
             AnyEvaluator::Trt(e) => e.b_max(),
+            #[cfg(feature = "nn-ort")]
+            AnyEvaluator::Ort(e) => e.b_max(),
         }
     }
 
@@ -86,6 +92,8 @@ impl AnyEvaluator {
             AnyEvaluator::Sm121(e) => e.evaluate_batch_pinned(states, out),
             #[cfg(all(feature = "nn-trt", target_os = "linux", trt_engine))]
             AnyEvaluator::Trt(e) => e.evaluate_batch_pinned(states, out),
+            #[cfg(feature = "nn-ort")]
+            AnyEvaluator::Ort(e) => e.evaluate_batch_pinned(states, out),
         }
     }
 
@@ -97,6 +105,8 @@ impl AnyEvaluator {
             AnyEvaluator::Sm121(_) => "sm121",
             #[cfg(all(feature = "nn-trt", target_os = "linux", trt_engine))]
             AnyEvaluator::Trt(_) => "trt",
+            #[cfg(feature = "nn-ort")]
+            AnyEvaluator::Ort(_) => "ort",
         }
     }
 }
@@ -121,6 +131,13 @@ impl From<crate::nn_trt::TrtEvaluator> for AnyEvaluator {
     }
 }
 
+#[cfg(feature = "nn-ort")]
+impl From<crate::nn_ort::OrtEvaluator> for AnyEvaluator {
+    fn from(e: crate::nn_ort::OrtEvaluator) -> Self {
+        AnyEvaluator::Ort(e)
+    }
+}
+
 /// TensorRT backend selection for SELF-PLAY / EVAL inference (the trainer NEVER
 /// uses TRT — training stays on tch).
 ///
@@ -136,10 +153,26 @@ impl From<crate::nn_trt::TrtEvaluator> for AnyEvaluator {
 pub fn trt_backend_from_env(b_max: usize) -> Option<AnyEvaluator> {
     match std::env::var("QUORIDOR_BACKEND").ok().as_deref() {
         Some("trt") => {}
+        // ONNX Runtime backend (CUDA EP): QUORIDOR_ORT_MODEL=<model.onnx>
+        // (+ ORT_DYLIB_PATH at the wheel's onnxruntime.dll). Same load-time-only
+        // fallback contract as TRT.
+        Some("ort") => {
+            let model = match std::env::var("QUORIDOR_ORT_MODEL").ok().filter(|p| !p.is_empty()) {
+                Some(p) => p,
+                None => {
+                    eprintln!(
+                        "quoridor: QUORIDOR_BACKEND=ort but QUORIDOR_ORT_MODEL is unset — \
+                         falling back to tch"
+                    );
+                    return None;
+                }
+            };
+            return ort_try_load(&model, b_max);
+        }
         None | Some("tch") | Some("torch") => return None,
         Some(other) => {
             eprintln!(
-                "quoridor: QUORIDOR_BACKEND={other:?} not understood (expected trt|tch) — \
+                "quoridor: QUORIDOR_BACKEND={other:?} not understood (expected trt|ort|tch) — \
                  using the tch path"
             );
             return None;
@@ -177,6 +210,29 @@ fn trt_try_load(plan: &str, b_max: usize) -> Option<AnyEvaluator> {
             None
         }
     }
+}
+
+/// Compiled-in half of the `ort` branch: try the model, fall back on error.
+#[cfg(feature = "nn-ort")]
+fn ort_try_load(model: &str, b_max: usize) -> Option<AnyEvaluator> {
+    match crate::nn_ort::OrtEvaluator::with_capacity(model, b_max) {
+        Ok(e) => Some(AnyEvaluator::Ort(e)),
+        Err(err) => {
+            eprintln!("quoridor: ORT session create failed ({err}) — falling back to tch");
+            None
+        }
+    }
+}
+
+/// Not-compiled-in half: `QUORIDOR_BACKEND=ort` on a build without the backend
+/// is a loud log + tch fallback, never a stall.
+#[cfg(not(feature = "nn-ort"))]
+fn ort_try_load(_model: &str, _b_max: usize) -> Option<AnyEvaluator> {
+    eprintln!(
+        "quoridor: QUORIDOR_BACKEND=ort but the ORT backend is not compiled in (build \
+         with --features nn-ort) — falling back to tch"
+    );
+    None
 }
 
 /// Not-compiled-in half: `QUORIDOR_BACKEND=trt` on a build without the shim is a
@@ -288,34 +344,53 @@ fn trt_eval_pair(
         std::env::var("QUORIDOR_TRT_EVAL_NSTATES").unwrap_or_else(|_| "2048".to_string());
     let min_agree =
         std::env::var("QUORIDOR_TRT_EVAL_MIN_AGREE").unwrap_or_else(|_| "99.0".to_string());
-    let t0 = Instant::now();
-    match std::process::Command::new("bash")
-        .arg(&script)
-        .arg(challenger_pt)
-        .arg(&chall_plan)
-        .env("QUORIDOR_NSTATES", &n_states)
-        .env("QUORIDOR_TRT_MIN_AGREE", &min_agree)
-        .status()
-    {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            eprintln!(
-                "quoridor: eval gate: challenger plan build/acceptance FAILED ({script} \
-                 exited {s}) — BOTH gate nets on tch"
-            );
-            return None;
+    // REUSE AN ALREADY-FRESH PLAN. `challenger_pt` is written ONCE per eval iter
+    // (orchestrate.rs `trainer.save_model(challenger_path)`), but this function is
+    // called once for the main gate and ONCE PER ANCHOR RUNG — six times per eval
+    // under prod11's 5-rung QUORIDOR_GATE_EXTRA. Measured on spark1: six identical
+    // 27-28 s ONNX->plan->trt_accept rebuilds of the same bytes, ~2.7 min of GPU
+    // burned per eval, each one `mv -f`-ing over the plan the previous rung just
+    // validated. Same freshness test as the champion side above.
+    let plan_fresh = (|| {
+        let plan_m = std::fs::metadata(&chall_plan).ok()?.modified().ok()?;
+        let pt_m = std::fs::metadata(challenger_pt).ok()?.modified().ok()?;
+        Some(plan_m >= pt_m)
+    })() == Some(true);
+    if plan_fresh {
+        eprintln!(
+            "quoridor: eval gate: challenger plan {chall_plan} already newer than \
+             {challenger_pt} — reusing (no rebuild)"
+        );
+    } else {
+        let t0 = Instant::now();
+        match std::process::Command::new("bash")
+            .arg(&script)
+            .arg(challenger_pt)
+            .arg(&chall_plan)
+            .env("QUORIDOR_NSTATES", &n_states)
+            .env("QUORIDOR_TRT_MIN_AGREE", &min_agree)
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                eprintln!(
+                    "quoridor: eval gate: challenger plan build/acceptance FAILED ({script} \
+                     exited {s}) — BOTH gate nets on tch"
+                );
+                return None;
+            }
+            Err(e) => {
+                eprintln!(
+                    "quoridor: eval gate: could not exec {script} ({e}) — BOTH gate nets on tch"
+                );
+                return None;
+            }
         }
-        Err(e) => {
-            eprintln!(
-                "quoridor: eval gate: could not exec {script} ({e}) — BOTH gate nets on tch"
-            );
-            return None;
-        }
+        eprintln!(
+            "quoridor: eval gate: challenger plan built + accepted in {:.1}s ({chall_plan})",
+            t0.elapsed().as_secs_f64()
+        );
     }
-    eprintln!(
-        "quoridor: eval gate: challenger plan built + accepted in {:.1}s ({chall_plan})",
-        t0.elapsed().as_secs_f64()
-    );
 
     // SYMMETRY: both engines load, or neither is served.
     let champ = crate::nn_trt::TrtEvaluator::with_capacity(champ_plan, b_max);
@@ -909,6 +984,11 @@ impl ParallelSelfPlay {
 /// removes completion-order nondeterminism. The throughput win is pure cross-game
 /// batching of the net forwards. On CUDA/fp16 the forward is NOT batch-invariant
 /// (see module docs), so this byte-equality is explicitly a CPU/fp32 guarantee.
+///
+/// `QUORIDOR_MCGS_DRIVER=1` ([`mcgs_driver_armed`], read ONCE at entry on the
+/// caller thread) reroutes EVERY game to [`play_self_play_game_mcgs`] under
+/// the mirrored graph config (see the dispatch comment below); env unset
+/// (default) = the tree paths, byte-identical to before the gate existed.
 pub fn run_parallel_selfplay(
     server: &BatchingServer,
     games: u32,
@@ -918,6 +998,26 @@ pub fn run_parallel_selfplay(
 ) -> Vec<GameOutcome> {
     if games == 0 {
         return Vec::new();
+    }
+    // QUORIDOR_MCGS_DRIVER=1 — read ONCE here on the caller thread (the
+    // workers branch on the captured bool, so the test override can arm a
+    // single call without touching the process env). Fail-early mirror of the
+    // graph driver's own asserts: an armed run combined with either Gumbel
+    // regime must die at setup, before the first game, not mid-shard inside a
+    // worker thread.
+    let use_mcgs = mcgs_driver_armed();
+    if use_mcgs {
+        assert_eq!(
+            game_cfg.gumbel_m, 0,
+            "QUORIDOR_MCGS_DRIVER=1 is incompatible with gumbel_m > 0 (QUORIDOR_GUMBEL_M): \
+             the graph driver has no Gumbel analogue — unset one of the two"
+        );
+        assert_eq!(
+            gumbel_targets_m(),
+            0,
+            "QUORIDOR_MCGS_DRIVER=1 is incompatible with QUORIDOR_GUMBEL_TARGETS: \
+             the graph driver has no completed-Q analogue — unset one of the two"
+        );
     }
     // Shared work counter: each worker claims the next game index until exhausted
     // (dynamic load-balancing — games vary widely in length).
@@ -941,7 +1041,31 @@ pub fn run_parallel_selfplay(
                     // batch_l > 1 runs the within-tree virtual-loss search so each
                     // game emits a wave the server multiplexes across games; batch_l
                     // == 1 keeps the byte-identical single-leaf path.
-                    let outcome = if cfg.batch_l > 1 {
+                    let outcome = if use_mcgs {
+                        // GRAPH driver (QUORIDOR_MCGS_DRIVER=1): the
+                        // McgsBatchedConfig mirrors the tree BatchedConfig below
+                        // field-for-field where a graph analogue exists — batch
+                        // shape (`batch_l`; VL gated off at 1 exactly like the
+                        // tree) and virtual-loss magnitude. `forced_k` /
+                        // `early_stop` / `solver` start off (the tree worker's
+                        // values) and are set PER MOVE inside the driver from
+                        // the same GameConfig fields the tree driver uses;
+                        // `fpu_reduction` and `eval_tt` are tree-only knobs
+                        // with no graph counterpart (the graph's node table
+                        // subsumes the eval TT's role) and do not apply.
+                        // batch_l == 1 dispatches here too (the sequential-
+                        // equivalent graph config), so an armed run NEVER
+                        // mixes tree games under an "mcgs" stamp.
+                        let mut mcfg = crate::mcgs::McgsBatchedConfig::new(cfg.batch_l.max(1));
+                        mcfg.vloss = cfg.n_vl.max(1);
+                        play_self_play_game_mcgs(
+                            GameState::start(),
+                            &client,
+                            game_cfg,
+                            mcfg,
+                            &mut rng,
+                        )
+                    } else if cfg.batch_l > 1 {
                         let bcfg = BatchedConfig {
                             batch_l: cfg.batch_l,
                             n_vl: cfg.n_vl.max(1),
@@ -950,7 +1074,11 @@ pub fn run_parallel_selfplay(
                             fpu_reduction: cfg.fpu_reduction,
                             forced_k: 0.0,
                             solver: false,
-                            eval_tt: false,
+                            // SELF-PLAY ONLY (opt-in): NN-eval transposition
+                            // cache. Eval-gate/webserve/bench paths stay
+                            // hardcoded off so the honesty stack is untouched.
+                            eval_tt: std::env::var("QUORIDOR_EVAL_TT").ok().as_deref()
+                                == Some("1"),
                         };
                         play_self_play_game_batched(
                             GameState::start(),
@@ -1085,9 +1213,24 @@ pub fn run_parallel_eval_match_openings(
 
 /// Shared engine behind the three public parallel-eval entry points: paired
 /// color-swapped games over pre-drawn `pair_seeds`, optional opening starts,
-/// per-side batch configs, pentanomial pair tallies. All tallies (including the
-/// per-bin pair counts) are pure sums over pairs, so the result is
-/// worker-count- and scheduling-invariant.
+/// per-side batch configs, pentanomial pair tallies.
+///
+/// ## What is and is not invariant (corrected — audit_aug11)
+///
+/// The AGGREGATION is worker-count- and scheduling-invariant: every tally is a
+/// pure sum over pairs, and each pair's opening and rng stream are pure
+/// functions of its pre-drawn seed. That is all this function guarantees.
+///
+/// The GAMES are not. Leaves reach the GPU through [`BatchingServer`]'s
+/// time-windowed coalescer, so which leaves share a forward depends on thread
+/// scheduling and machine load; per Contract #3 (module docs) a CUDA forward is
+/// not bit-identical across batch compositions, and a last-ULP prior difference
+/// can flip `best_action`. Two runs with identical seeds may therefore differ.
+/// Measured on the win box (tch/fp32/4070 Ti, prod9_final vs prod6b_plus184,
+/// 128 sims, start position): identical W/L/D and pentanomial across 3 repeats
+/// at workers=8 and across workers=1/2/8 — so the effect did not bite there,
+/// but it is NOT prevented by construction and must not be relied on. Only the
+/// CPU path is pinned (`batching_client_eq_solo`).
 #[allow(clippy::too_many_arguments)]
 fn run_parallel_eval_match_impl(
     champion_server: &BatchingServer,
@@ -1101,12 +1244,23 @@ fn run_parallel_eval_match_impl(
 ) -> crate::PairMatchResult {
     use crate::{pair_bin, play_eval_game_batched_asym, GameWinner};
 
+    // FPU: the gate has always run the legacy NaN (Q=0 for unvisited children)
+    // FPU while the DEPLOYED search runs 0.2 (webserve.rs:692, the fix for the
+    // measured "1 sim beats 8 sims" inversion) — so "512 sims" names two
+    // different searches and the gate is not measuring what ships. Flipping it
+    // silently would invalidate every historical gate reading, so it is an
+    // opt-in knob: run a controlled A/B (`probe_eval` with and without) before
+    // changing the production default.
+    let eval_fpu: f32 = std::env::var("QUORIDOR_EVAL_FPU")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(f32::NAN);
     let mk = |l: usize| BatchedConfig {
         batch_l: l.max(1),
         n_vl: 1,
         max_collisions: l.max(1) as u32,
         early_stop: false,
-        fpu_reduction: f32::NAN,
+        fpu_reduction: eval_fpu,
         forced_k: 0.0,
         solver: false,
         eval_tt: false,
@@ -1590,6 +1744,76 @@ mod tests {
         drop(server);
         assert!(k1.iter().any(|g| !g.samples.is_empty()), "batched self-play produced no samples");
         assert_outcomes_byte_eq(&k1, &k4);
+    }
+
+    // --- MCGS driver dispatch (QUORIDOR_MCGS_DRIVER=1) ----------------------- //
+    /// The ARMED worker dispatch (via the per-thread test override — the env
+    /// OnceLock stays untouched for sibling tests) must (a) play complete
+    /// games with normalized policy targets, (b) stamp `search_driver =
+    /// "mcgs"`, and (c) be EXACTLY [`play_self_play_game_mcgs`] under the
+    /// mirrored graph config — proven by byte-equality against a direct
+    /// sequential run of the graph driver on the raw CPU/fp32 evaluator with
+    /// the same per-game seeds (the same equivalence shape as
+    /// `parallel_selfplay_eq_sequential`, so a silent fall-through to the
+    /// tree path or a drifted config mirror cannot pass).
+    #[test]
+    fn parallel_selfplay_mcgs_driver_dispatch() {
+        if !model_present() {
+            return;
+        }
+        let base_seed = 0x9C65_D81Bu64;
+        let games = 2u32;
+        let game_cfg = det_cfg();
+
+        crate::selfgame::MCGS_DRIVER_TEST_OVERRIDE.with(|c| c.set(Some(true)));
+        assert_eq!(
+            game_cfg.label_convention().search_driver,
+            "mcgs",
+            "armed stamp must say mcgs"
+        );
+        // b_max holds K concurrent batch_l-wide waves: 2 workers * batch_l 4 = 8.
+        let ev = TchEvaluator::with_config_capacity(MODEL, tch::Device::Cpu, false, 8).expect("cpu");
+        let server = BatchingServer::new(ev, Duration::from_micros(400));
+        let armed = run_parallel_selfplay(
+            &server,
+            games,
+            base_seed,
+            &game_cfg,
+            ParallelSelfPlay { k_workers: 2, batch_l: 4, n_vl: 1, fpu_reduction: f32::NAN },
+        );
+        drop(server);
+        crate::selfgame::MCGS_DRIVER_TEST_OVERRIDE.with(|c| c.set(None));
+        assert_eq!(game_cfg.label_convention().search_driver, "tree", "disarmed stamp restored");
+
+        assert_eq!(armed.len(), games as usize);
+        assert!(armed.iter().all(|g| !g.samples.is_empty()), "armed games must record samples");
+        for (gi, g) in armed.iter().enumerate() {
+            for (si, s) in g.samples.iter().enumerate() {
+                let sum: f32 = s.policy.iter().sum();
+                assert!(
+                    (sum - 1.0).abs() < 1e-3,
+                    "game {gi} sample {si}: armed policy target must normalize ({sum})"
+                );
+            }
+        }
+
+        // Byte-exact against the graph driver run directly with the mirrored
+        // config (CPU/fp32: the BatchingClient forward == the raw forward).
+        let raw = TchEvaluator::with_config(MODEL, tch::Device::Cpu, false).expect("cpu");
+        let mut direct: Vec<GameOutcome> = Vec::with_capacity(games as usize);
+        for i in 0..games {
+            let mut rng = Rng::new(game_seed(base_seed, i));
+            let mut mcfg = crate::mcgs::McgsBatchedConfig::new(4);
+            mcfg.vloss = 1;
+            direct.push(play_self_play_game_mcgs(
+                GameState::start(),
+                &raw,
+                &game_cfg,
+                mcfg,
+                &mut rng,
+            ));
+        }
+        assert_outcomes_byte_eq(&direct, &armed);
     }
 
     // --- parallel eval match: exact-0.5 color fairness + worker invariance --- //

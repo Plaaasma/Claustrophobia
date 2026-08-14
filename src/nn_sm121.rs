@@ -31,6 +31,15 @@ use crate::{encode_into, legal_mask_into, GameState, ACTION_COUNT, TENSOR_LEN};
 /// One `(priors, value)` evaluation result (matches `nn::EvalResult`).
 type EvalResult = (Vec<(usize, f32)>, f32);
 
+// 16-PLANE ONLY — deliberately NOT planes-aware (unlike nn/nn_trt/nn_ort): the
+// engine C ABI (`quoridor_engine_create`) carries no plane count and the sm_121
+// `weights.bin` dump format bakes the 16-plane stem into its layout, so a
+// per-instance `planes` here needs an engine.cu ABI + weight-dump change (Spark
+// deployment — out of scope for the planes-aware pass). Every sm_121 path
+// (GB10 self-play) stays on the 16-plane encoding; this guard goes off loudly
+// if the canonical encoding ever changes shape underneath it.
+const _: () = assert!(TENSOR_LEN == 16 * 9 * 9, "sm121 engine serves the 16-plane encoding only");
+
 /// Default maximum serving batch — mirrors [`crate::nn::DEFAULT_B_MAX`]. The
 /// engine sizes its device buffers + CUDA graph for this at create time.
 pub const DEFAULT_B_MAX: usize = 1024;

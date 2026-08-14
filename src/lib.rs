@@ -12,13 +12,17 @@ pub mod action;
 pub mod bitboard;
 pub mod encode;
 pub mod mcts; // always compiled, std-only
+pub mod mcgs; // Monte-Carlo GRAPH search (transposition-merging PUCT; sequential v1, opt-in — std-only)
 pub mod movegen;
 pub mod state;
+pub mod zobrist; // incremental 64-bit position hashing (MCGS node identity; std-only)
 pub mod selfplay; // always compiled, std-only
 pub mod sample; // Phase 4.1: self-play sample format + serialization (std-only)
 pub mod selfgame; // Phase 4.1: self-play game runner (std-only)
 pub mod replay; // Phase 4.2: replay buffer + dataset sampling (std-only)
 pub mod eval; // Phase 4.4: evaluation match + gating (std-only, always compiled)
+pub mod solve; // certified-endgame machinery: memoized oracle + bounded proof solver (std-only)
+pub mod endgame; // certified endgame: PIN/stuck terminal rules (B) + move filter / vpin / slack / T-3 (C+D)
 pub mod event; // wandb NDJSON event stream — std-only, always compiled (see module docs)
 #[cfg(feature = "nn")]
 pub mod nn; // gated: tch / libtorch inference
@@ -40,6 +44,12 @@ pub mod nn_sm121;
 // QUORIDOR_TRT_ENGINE=<path.plan> (self-play/eval inference only, never training).
 #[cfg(all(feature = "nn-trt", target_os = "linux", trt_engine))]
 pub mod nn_trt;
+// ONNX Runtime inference backend — drop-in evaluator, pure Rust (`ort` crate,
+// load-dynamic), any OS. The Windows counterpart to the TRT shim: runs the same
+// acceptance-gated ONNX via the CUDA EP. Runtime selection: QUORIDOR_BACKEND=ort
+// + QUORIDOR_ORT_MODEL=<model.onnx> (self-play/eval inference only).
+#[cfg(feature = "nn-ort")]
+pub mod nn_ort;
 
 pub use action::{
     index_to_move, legal_mask, legal_mask_into, mirror_action, move_to_index, ACTION_COUNT,
@@ -49,25 +59,62 @@ pub use bitboard::{
     cell, reaches, slot, BOARD, COL0, COL8, GOAL, HMASK, ROW0, ROW8, START_CELL, START_WALLS, VMASK,
 };
 pub use encode::{
-    encode, encode_into, mirror_state, mirror_state_into, DIST_DIFF, DIST_NORM, H_WALL, LEGAL_H,
+    encode, encode20, encode20_into, encode_into, mirror_state, mirror_state20,
+    mirror_state20_into, mirror_state_into, planes_from_env, reconstruct_state,
+    ATTACK_H,
+    ATTACK_V, DIST_DIFF, DIST_NORM, H_WALL, LEGAL_H,
     LEGAL_V, OPP_DIST, OPP_DIST_THREAT, OPP_PAWN, OPP_PATH, OPP_WALLS_LEFT, OWN_DIST,
     OWN_DIST_THREAT, OWN_PAWN, OWN_PATH,
-    OWN_WALLS_LEFT, PLANES, PLANE_H, PLANE_SIZE, PLANE_W, SIDE_TO_MOVE, TENSOR_LEN, V_WALL,
+    OWN_WALLS_LEFT, PLANES, PLANES20, PLANE_H, PLANE_SIZE, PLANE_W, SIDE_TO_MOVE, TENSOR_LEN,
+    TENSOR_LEN20, THREAT_H, THREAT_V, V_WALL, WALL_DELTA_NORM,
 };
-pub use movegen::{generate_all_moves, generate_pseudo, is_wall_path_legal, MoveBuf, MAX_MOVES};
+pub use mcgs::{
+    run_mcgs, run_mcgs_batched, run_mcgs_batched_full, run_mcgs_batched_reused,
+    run_mcgs_batched_with_noise, run_mcgs_mix, McgsBatchedConfig, McgsGraph, McgsResult,
+};
+pub use movegen::{
+    generate_all_moves, generate_pawn_moves, generate_pseudo, is_wall_path_legal,
+    is_wall_path_legal_flood, legal_wall_masks, MoveBuf, MAX_MOVES,
+};
 pub use state::{GameState, Move, MoveKind, Undo};
+pub use zobrist::{
+    zobrist_delta, zobrist_key, zobrist_make, zobrist_unmake, NoHashHasher, ZobristBuildHasher,
+};
 pub use selfplay::{
-    resign_disabled_for_game, sample_action_by_temperature, sample_dirichlet, should_resign,
+    resign_disabled_for_game, sample_action_by_temperature, sample_dirichlet,
+    sample_policy_by_temperature, should_resign,
     ResignConfig, RootNoise, SelfPlayParams, TemperatureSchedule, TAU_ARGMAX_EPS,
 };
 pub use sample::{
-    assign_values, assign_values_discounted, assign_values_discounted_at, cap_goal_distance_score, goal_distance, read_samples,
-    write_samples, CAP_DIST_SCALE, GameMeta, GameResult, Sample,
+    assign_values, assign_values_discounted, assign_values_discounted_at, cap_goal_distance_score, goal_distance, read_label_convention, read_samples,
+    samples_to_planes20, write_samples, write_samples_stamped, CAP_DIST_SCALE, GameMeta,
+    GameResult, LabelConvention, Sample,
 };
 pub use selfgame::{
-    apply_opening_line, forced_win_move, instant_win_move, load_opening_book, opening_starts,
-    play_self_play_game, play_self_play_game_batched, race_move, race_policy_move, race_solve,
-    CapScoring, GameConfig, GameOutcome, OpeningBook,
+    apply_opening_line, count_weighted_score, forced_win_move, gumbel_targets_m,
+    human_gate_starts,
+    human_rung_verdict, instant_win_move, load_opening_book, load_opening_book_lines,
+    mcgs_driver_armed,
+    opening_starts, play_self_play_game, play_self_play_game_batched, play_self_play_game_mcgs,
+    race_move, race_policy_move, race_solve,
+    racer_band, racer_cutoff, CapScoring, GameConfig, GameOutcome, HumanGateSpec, OpeningBook,
+};
+pub use solve::{
+    proof_value, solve_board, solve_endgame, solve_endgame_move, solve_endgame_move_tl,
+    solve_endgame_tl, walls_in_hand, Exact, Oracle, OracleTable, ProofCaps,
+};
+pub use endgame::{
+    bitmask_terminal_win, dist_to_goal_field, endgame_entry_ok, has_pawn_move, is_mono_stuck,
+    is_mono_stuck_win, is_pin, is_pin_win, pin_stuck_domain,
+};
+pub use endgame::{
+    at_contact, bundle_mask, crit_v_slot_row, dist_from_cell,
+    endgame_features, endgame_filter, endgame_filter_budget, endgame_filter_enabled,
+    endgame_filter_mode, endgame_filter_with, home_row, goal_row, is_mono_stuck_strict,
+    iso_row, move_cost, next_waste, phi_k0, placed_walls,
+    seal_contact, seal_draw_cutoff, seal_draw_cutoff_for, slack_door_race, slack_parity_bit,
+    t3_bundle_cutoff, t3_bundle_verdict_ungated, t3_cutoff_enabled, t3_disjoint, t3_max_placed,
+    vpin_slots, EndgameFeatures, EndgameFilter, EndgameFilterMode, SEAL_BIG, SLACK_UMIN,
 };
 pub use replay::{mirror_sample, Batch, ReplayBuffer};
 pub use eval::{

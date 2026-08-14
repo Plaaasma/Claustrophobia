@@ -24,7 +24,12 @@ OURS = os.environ.get("LADDER_OURS", "http://127.0.0.1:9172")
 KA = "http://127.0.0.1:9715"
 
 
-def post(url: str, obj: dict, timeout: float = 600.0) -> dict:
+def post(url: str, obj: dict, timeout: float = 1800.0) -> dict:
+    # 1800s: Ka on DirectML can stall for many minutes when our 512-sim
+    # searches + deepgen saturate the GPU (observed 600s+ on a single /move,
+    # Aug 10). Ka is non-reentrant, so a timeout must NOT be retried — the
+    # server may still be working the request; a long timeout is the only
+    # safe option.
     req = urllib.request.Request(
         url, json.dumps(obj).encode(), {"Content-Type": "application/json"}
     )
@@ -60,7 +65,12 @@ def play_game(
     ka_nodes: int, our_first: bool, opening: list[str] | None = None, move_cap: int = 200,
     our_sims: int = 1,
 ) -> dict:
-    post(OURS + "/api/new", {})
+    fresh = post(OURS + "/api/new", {})
+    # ATOMIC vs concurrent resets: webserve holds ONE global game per process.
+    # A browser tab on the same port, a second ladder, or ka_heal relaunching
+    # the server mid-run silently reparents our game; expectGen makes
+    # engine_move 409 instead of searching someone else's position.
+    gen = str(fresh.get("gameGen", ""))
     ka_actions: list[str] = []  # Ka's coordinate system
     actions: list[str] = []  # ours (for the log)
     t0 = time.time()
@@ -74,7 +84,10 @@ def play_game(
     for ply in range(n_open, move_cap):
         our_turn = (ply % 2 == 0) == our_first
         if our_turn:
-            r = post(OURS + "/api/engine_move", {"sims": str(our_sims), "device": "gpu"})
+            r = post(
+                OURS + "/api/engine_move",
+                {"sims": str(our_sims), "device": "gpu", "expectGen": gen},
+            )
             mv = (r.get("lastEngine") or {}).get("notation")
             if not mv:
                 return {"error": f"no engine move at ply {ply}: {r}"}
@@ -111,6 +124,24 @@ def main() -> None:
     ap.add_argument("--our-sims", type=int, default=1)
     ap.add_argument("--book", default="runs/openings/human_openings.jsonl")
     ap.add_argument("--seed", type=int, default=20260709)
+    # weighted = sample lines by human frequency (count field). uniform was the
+    # old behavior and it inverts the book: the 73.5%-mass balanced mainline
+    # almost never appears while sub-0.1% junk sidelines (many pre-decided at
+    # |v|>0.45) dominate — pinning any paired score near 40-50% regardless of
+    # engine strength.
+    # exhaustive = play the top --book-top lines by count, each seat once, and
+    # report a count-weighted score. Sampling with replacement re-plays cells
+    # that carry no new information: OUR side is exactly deterministic
+    # (audit_aug11: 3/3 byte-identical 512-sim replays), and while KA's replies
+    # are NOT reproducible (audit_aug11: 6 of 8 repeated (line, seat) cells
+    # diverged, always first on a Ka ply, at plies 35-64), every one of those
+    # 8 repeats still ended with the SAME winner in the SAME number of plies.
+    # So a repeated cell adds zero independent information: `--pairs N
+    # --book-mode weighted` over the human book draws only 2.3 distinct lines
+    # on average (P(all 5 identical) = 21%). exhaustive mode is the cert
+    # protocol; weighted is for exploration only, never for a gating number.
+    ap.add_argument("--book-mode", choices=["weighted", "uniform", "exhaustive"], default="weighted")
+    ap.add_argument("--book-top", type=int, default=20)
     args = ap.parse_args()
 
     import random
@@ -118,31 +149,87 @@ def main() -> None:
     openings = []
     if args.book:
         with open(args.book, encoding="utf-8") as f:
-            openings = [json.loads(line)["moves"] for line in f if line.strip()]
+            openings = [json.loads(line) for line in f if line.strip()]
     rng = random.Random(args.seed)
 
+    if args.book_mode == "exhaustive":
+        # --pairs is meaningless here (one pair per book line); say so loudly
+        # rather than silently playing 4x the requested games.
+        if args.pairs != ap.get_default("pairs"):
+            print(f"note: --pairs {args.pairs} ignored in exhaustive mode "
+                  f"(one pair per book line; use --book-top)")
+        book_lines = sorted(openings, key=lambda o: -o.get("count", 1))[: args.book_top]
+        total_mass = sum(o.get("count", 1) for o in openings)
+        covered = sum(o.get("count", 1) for o in book_lines)
+        print(
+            f"exhaustive book: top {len(book_lines)} lines, "
+            f"{covered}/{total_mass} = {covered / total_mass:.1%} of human mass"
+        )
+    else:
+        book_lines = None
+
     wins = losses = draws = 0
-    for p in range(args.pairs):
-        opening = rng.choice(openings) if openings else None
+    wsum = wtot = 0.0
+    n_pairs = len(book_lines) if book_lines is not None else args.pairs
+    for p in range(n_pairs):
+        if book_lines is not None:
+            line = book_lines[p]
+        elif openings and args.book_mode == "weighted":
+            line = rng.choices(openings, weights=[o.get("count", 1) for o in openings])[0]
+        elif openings:
+            line = rng.choice(openings)
+        else:
+            line = None
+        opening = line["moves"] if line else None
         for our_first in (True, False):
             g = play_game(args.nodes, our_first, opening=opening, our_sims=args.our_sims)
-            rec = {"nodes": args.nodes, "our_sims": args.our_sims, "our_first": our_first, **g}
+            rec = {
+                "nodes": args.nodes,
+                "our_sims": args.our_sims,
+                "our_first": our_first,
+                "book_mode": args.book_mode if line else None,
+                "opening": opening,
+                "opening_count": line.get("count") if line else None,
+                **g,
+            }
             with open("ka/ladder_results.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({k: v for k, v in rec.items() if k != "moves"}) + "\n")
+            # Full record incl. moves — opening-book source (build_external_openings.py).
+            with open("ka/ladder_lines.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
             if "error" in g:
+                # The failed game is ALREADY appended to both jsonl files above;
+                # emit an explicit marker so a consumer grepping for RUNG sees a
+                # truncated rung instead of nothing (and never a silent partial).
                 print(f"nodes={args.nodes} our_first={our_first} ERROR: {g['error']}")
+                print(
+                    f"RUNG ABORTED ka={args.nodes} oursims={args.our_sims}: "
+                    f"partial us {wins} - {losses} ka ({draws} draws) "
+                    f"after {2 * p + int(not our_first)} of {2 * n_pairs} games — DO NOT USE"
+                )
                 return
             if g.get("draw"):
                 draws += 1
+                if line is not None:
+                    wsum += line.get("count", 1) * 0.5
+                    wtot += line.get("count", 1)
                 print(f"nodes={args.nodes} our_first={our_first} DRAW (move cap)")
                 continue
             wins += g["our_win"]
             losses += not g["our_win"]
+            if line is not None:
+                wsum += line.get("count", 1) * float(g["our_win"])
+                wtot += line.get("count", 1)
             print(
                 f"nodes={args.nodes} our_first={our_first} "
                 f"{'WE WIN' if g['our_win'] else 'ka wins'} in {g['plies']} plies ({g['secs']}s)"
             )
     print(f"RUNG ka={args.nodes} oursims={args.our_sims}: us {wins} - {losses} ka ({draws} draws)")
+    if wtot > 0:
+        print(
+            f"WEIGHTED ka={args.nodes} oursims={args.our_sims}: "
+            f"{wsum / wtot:.1%} count-weighted over {n_pairs} openings ({args.book_mode})"
+        )
 
 
 if __name__ == "__main__":

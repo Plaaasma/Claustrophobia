@@ -6,7 +6,7 @@ torchrun, one rank per Spark:
   # rank 0 (Spark1, master; iface = the ConnectX port):
   NCCL_SOCKET_IFNAME=enp1s0f1np1 GLOO_SOCKET_IFNAME=enp1s0f1np1 \
   torchrun --nnodes=2 --nproc-per-node=1 --node-rank=0 \
-      --master-addr=<master-node-ip> --master-port=29500 \
+      --master-addr=<MASTER-ADDR> --master-port=29500 \
       python/pretrain_ddp.py
   # rank 1 (Spark2): same, --node-rank=1
 
@@ -49,13 +49,18 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from quoridor_az.network import build_network, config_from_env  # noqa: E402
 
-PLANES, H, W = 16, 9, 9
+PLANES, H, W = int(os.environ.get("QUORIDOR_PLANES", "16")), 9, 9  # 20 = v20 wall-saliency encoding
 TENSOR_LEN = PLANES * H * W
 N_ACTIONS = 209
 # encode.rs mirror_state_into plane classes (verified against dump_mirror):
 FLIP9 = [0, 1, 7, 8, 9, 10, 14, 15]  # full 9-column flip (c -> 8-c)
 FLIP8 = [2, 3, 11, 12]               # wall planes: c -> 7-c for c<8, col 8 kept
 # every other plane is a scalar broadcast, copied verbatim.
+if PLANES == 20:
+    # v20 wall-saliency planes 16-19 live on the 8x8 slot grid like the wall
+    # occupancy planes -> same 8-column flip. Orientation does not swap under
+    # a left-right mirror (H stays H, V stays V).
+    FLIP8 = FLIP8 + [16, 17, 18, 19]
 
 
 def env_s(k: str, d: str) -> str:
@@ -202,6 +207,15 @@ def main() -> None:
 
     cfg = config_from_env()
     net = build_network(cfg).to(dev)
+    # QUORIDOR_INIT: warm-start from a prior checkpoint of the SAME arch (a
+    # traced .pt from save_ckpt or the Rust trainer) — used by the distill run
+    # to start from the sweep's 12k-step pretrain instead of random init.
+    init_path = os.environ.get("QUORIDOR_INIT", "")
+    if init_path:
+        jit_init = torch.jit.load(init_path, map_location="cpu")
+        net.load_state_dict(jit_init.state_dict())
+        if rank == 0:
+            print(f"warm init from {init_path}", flush=True)
     n_params = sum(p.numel() for p in net.parameters())
     if rank == 0:
         print(
@@ -211,7 +225,17 @@ def main() -> None:
         )
     model = DDP(net, device_ids=[0]) if world > 1 else net
 
-    states, pols, vals, aux = load_corpus(corpus, rank)
+    # DISTILLATION: QUORIDOR_DISTILL_CACHE points at a distill_relabel.py npz
+    # (states + TEACHER soft policy/value + original aux) — training then IS
+    # distillation with zero further changes.
+    cache = os.environ.get("QUORIDOR_DISTILL_CACHE", "")
+    if cache:
+        z = np.load(cache)
+        states, pols, vals, aux = z["states"], z["pols"], z["vals"], z["aux"]
+        if rank == 0:
+            print(f"distill cache: {len(vals)} samples (teacher {z['teacher']})", flush=True)
+    else:
+        states, pols, vals, aux = load_corpus(corpus, rank)
     n_samples = len(vals)
     states_t = torch.from_numpy(states)  # CPU pinned-ish; gathered per batch
     pols_t = torch.from_numpy(pols)
@@ -247,11 +271,18 @@ def main() -> None:
     if rank == 0 and os.environ.get("QUORIDOR_WANDB", "0") not in ("0", ""):
         import wandb  # only imported when tracking is enabled
 
+        default_name = f"pretrain-{cfg.blocks}x{cfg.filters}-{os.path.basename(corpus.rstrip('/'))}"
         wb = wandb.init(
             project=os.environ.get("WANDB_PROJECT", "quoridor-az"),
-            name=f"pretrain-{cfg.blocks}x{cfg.filters}-{os.path.basename(corpus.rstrip('/'))}",
+            # QUORIDOR_WANDB_NAME distinguishes same-shape variants (gpool/nbt)
+            # in arch sweeps; the config below carries the full topology.
+            name=os.environ.get("QUORIDOR_WANDB_NAME") or default_name,
             config={
                 "blocks": cfg.blocks, "filters": cfg.filters, "params": n_params,
+                "gpool_every": cfg.gpool_every, "nbt": cfg.nbt,
+                "se_enabled": cfg.se_enabled,
+                "attn_blocks": cfg.attn_blocks, "attn_heads": cfg.attn_heads,
+                "attn_mlp_ratio": cfg.attn_mlp_ratio,
                 "world": world, "batch": batch, "global_batch": batch * world,
                 "steps": steps, "peak_lr": peak_lr, "ema": ema_d, "aux_w": aux_w,
                 "corpus": corpus, "samples": n_samples, "seed": seed,

@@ -29,7 +29,7 @@ import json
 import time
 import urllib.request
 
-BASE = "http://127.0.0.1:9172"
+BASE = "http://127.0.0.1:9172"  # overridable via --base (sentinel uses 9173)
 
 
 def post(path: str, obj: dict, timeout: float = 300.0) -> dict:
@@ -40,11 +40,11 @@ def post(path: str, obj: dict, timeout: float = 300.0) -> dict:
         return json.loads(r.read())
 
 
-def search_prefix(prefix: list[str], sims: int, _retry: bool = True):
+def search_prefix(prefix: list[str], sims: int, _tries: int = 5):
     """Fresh game, replay prefix, one engine search; returns ([(move, share)],
     root_value). The engine's own move is NOT kept — only the root output.
-    Retries once on replay failure (webserve is single-game: anything else
-    touching it mid-walk resets the state under us)."""
+    Retries with backoff on replay failure (webserve is single-game: anything
+    else touching it mid-walk resets the state under us)."""
     try:
         post("/api/new", {})
         for mv in prefix:
@@ -53,10 +53,10 @@ def search_prefix(prefix: list[str], sims: int, _retry: bool = True):
                 raise RuntimeError(f"replay rejected {mv!r} after {prefix}: {a}")
         r = post("/api/engine_move", {"sims": str(sims), "device": "gpu"})
     except Exception:
-        if not _retry:
+        if _tries <= 1:
             raise
-        time.sleep(2)
-        return search_prefix(prefix, sims, _retry=False)
+        time.sleep(2 * (6 - _tries))
+        return search_prefix(prefix, sims, _tries=_tries - 1)
     le = r.get("lastEngine") or {}
     top = le.get("top") or []
     return [(t["notation"], float(t["share"])) for t in top], le.get("value")
@@ -80,7 +80,12 @@ def main() -> None:
                     help="PREFIX:m1,m2 — force extra branches at PREFIX (e.g. the ply-6 hub)")
     ap.add_argument("--evals-out", default="runs/openings/model_openings_evals.jsonl",
                     help="per-searched-prefix root evals (side-to-move view); empty to skip")
+    ap.add_argument("--base", default="",
+                    help="webserve instance to search against (sentinel stack uses 9173)")
     args = ap.parse_args()
+    if args.base:
+        global BASE
+        BASE = args.base
     deep_from = args.deep_from if args.deep_from is not None else args.depth
     seed_prefix, seed_moves = None, []
     if args.seed and ":" in args.seed:

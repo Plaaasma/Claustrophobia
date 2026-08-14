@@ -1,0 +1,147 @@
+# Quoridor AlphaZero — production11: RL from distill gen3 student (2026-08-10).
+# Net: 20-PLANE tf-hybrid 6c6a-192 gpool/3 (distill3_tfhybrid20.pt) — trained on
+# the frozen 1,149,639-position deepgen set with 8fa7 soft targets, then beat its
+# teacher 15-14-1 at 512 sims (student floor). First 20-plane production line:
+# spark runner must export QUORIDOR_PLANES=20; TRT plans rebuilt at 20p; anchors
+# stay 16p (planes-aware evaluators, per-instance — commit 65fc6fc).
+# Knobs are a straight clone of production10.kv (only paths + seed changed).
+# Loaded by `train_loop`; QUORIDOR_* env vars still override any line below.
+# champion_path is a COPY of the canonical net — promotions overwrite it IN
+# PLACE; seed the run by copying distill3_tfhybrid20.pt to champion+challenger.
+
+# ---- run ----
+seed = 20260810
+device = cuda
+# one SGDR cycle per process run (cycle wrapper relaunches; schedule total=16000 = 500*32)
+iterations = 500
+
+# ---- paths ----
+champion_path = runs/prod11/champion.pt
+challenger_path = runs/prod11/challenger.pt
+varstore_path = runs/prod11/trainer.ot
+metrics_path = runs/prod11/metrics.jsonl
+
+# ---- self-play ----
+games_per_iter = 64
+# 100 (up from the wall-spam-bootstrap 60): mean decisive game is ~50 plies, so
+# only genuinely long strategic games are affected; fewer proxy-valued
+# truncations (~19% at cap 60) and less ply-aliasing noise in the value head.
+move_cap = 100
+use_root_noise = true
+selfplay.c_puct = 1.5
+selfplay.n_sims = 512
+# AZ scales alpha by branching: chess ~35 moves -> 0.3; Quoridor ~131 legal at
+# the start -> ~0.1-0.15. 0.3 was chess-scale and over-noised the root priors.
+selfplay.dirichlet_alpha = 0.15
+selfplay.dirichlet_epsilon = 0.25
+selfplay.tau_init = 1.0
+selfplay.tau_final = 0.001
+selfplay.cutoff_moves = 30
+# Resignation (Lc0 recipe): a hopeless side resigns, saving the compute of
+# playing out lost games; 10% of games hold resignation out (played to the end)
+# so the false-positive rate stays measurable in the data. Threshold -0.80 (not
+# -0.90) because DISCOUNTED value targets (below) sit above -1 when the loss is
+# still plies away: -0.80 ~= resign when the loss is within ~22 plies at 0.99.
+selfplay.resign_enabled = true
+selfplay.resign_threshold = -0.8
+selfplay.resign_playout_fraction = 0.1
+selfplay.workers = 16
+selfplay.coalesce_us = 500
+# Within-tree virtual-loss batching: 16 games x 8-leaf waves = 128-batch GPU
+# forwards with only 16 threads (~4x self-play throughput on GB10). Also reused
+# by the parallel eval match. Set to 1 for the exact single-leaf path.
+selfplay.batch_l = 8
+# Lc0-style tree reuse: the played move's subtree seeds the next ply's search
+# (~1.5-2x effective sims per move for free).
+selfplay.tree_reuse = true
+# Wall-less race = decided foot race: play the optimal shortest-path move with a
+# one-hot policy sample instead of searching (perfect racing supervision, free).
+selfplay.race_shortcut = true
+# "Win faster" signal: decisive value targets decay gamma^(plies-to-end), so a
+# win in 20 outvalues a win in 80 — the value head learns to CONVERT winning
+# positions instead of shuffling (the classic AZ blind spot seen vs gorisanson).
+selfplay.value_discount = 0.99
+# KataGo playout-cap randomization: 25% of moves get the FULL noisy 800-sim
+# search + a policy sample; the rest play cheap 150-sim noiseless searches that
+# only steer the game (no sample). ~2.5-3x games/s at unchanged target quality.
+selfplay.full_search_prob = 0.25
+selfplay.cheap_sims = 128
+# GUMBEL roots for full searches (16 sequential-halving candidates): valid
+# policy improvement at low sims — full-move budget drops 800 -> 256 at equal
+# learning signal (the v2 headline datagen multiplier).
+selfplay.gumbel_m = 0
+# KataGo forced playouts + policy-target pruning (inactive under Gumbel, which
+# replaces noise+PUCT at the root; kept for any non-Gumbel fallback runs).
+selfplay.forced_k = 2.0
+# Lc0 first-play-urgency reduction for all PUCT searches (cheap moves, evals).
+selfplay.fpu_reduction = 0.2
+# Q/Z mixed value targets: half outcome, half search root value.
+selfplay.q_mix = 0.25
+# Up to 2 random unrecorded opening plies per game (trajectory de-correlation).
+selfplay.opening_random_plies = 2
+# Auto-tune the resign threshold from holdout false positives.
+selfplay.adaptive_resign = true
+
+# ---- buffer ----
+buffer_capacity = 600000
+
+# ---- training ----
+# REPLAY-RATIO FIX (2026-08-07 roadmap): 128 steps x 256 batch = 32,768 draws/iter
+# against only ~700 NEW live samples/iter -> ~42x reuse (practice band 4-8x).
+# That overfit engine produced 114 champions in 9 days at flat external Elo
+# (-5.9/day certified drift). 32 steps -> ~11x reuse.
+train.steps_per_iter = 32
+train.batch_size = 256
+train.mirror_prob = 0.5
+# SGDR: resume is WEIGHTS-ONLY (schedule step resets to 0 every relaunch), so
+# any relaunch restarts the cosine from its peak — with the old peak 1e-4 that
+# was a silent LR spike + cold Adam moments each restart. Own that mechanic:
+# short deliberate cycles at the true resume LR. Peak nudges only at weekly
+# cert boundaries, bounds 4e-5..8e-5.
+train.lr = 0.00006
+# AdamW: decay is DECOUPLED (scales with lr) — 1e-4 here would be silent
+# regularization-off. 0.01 standard; probe 0.03 later; hard cap 0.03.
+train.weight_decay = 0.01
+train.grad_clip_norm = 2.0
+train.optimizer = adamw
+# One 500-iter SGDR cycle: total = iterations(500) * steps_per_iter(32) = 16000.
+train.schedule = cosine:total=16000,min_lr=0.000015,warmup=500
+# Auxiliary heads (moves-left + final race differential) and EMA champion
+# weights (the gate sees the smoothed net; training iterate untouched).
+train.aux_loss_weight = 0.1
+# EMA horizon tied to gate cadence: decay = 1 - 1/(1.5 * eval_every * steps_per_iter)
+# = 1 - 1/576. RECOMPUTE whenever steps_per_iter or eval_every changes.
+train.ema_decay = 0.9983
+
+# ---- eval + gating ----
+# The eval match now runs PARALLEL + BATCHED (run_parallel_eval_match: two
+# BatchingServers, workers x batch_l waves — self-play throughput), so a real
+# gate is affordable: 100 games @ 320 sims. At 24 games the old gate promoted an
+# EQUAL challenger ~27% of the time (SE ~0.10); at 100 games SE ~0.05 and a
+# 50-Elo-worse challenger passes <1% of the time. Eval sims now match self-play
+# sims (same search regime as data generation).
+# 12 (was 6): gate spacing must be >= the EMA horizon (1.5 cycles at the new
+# decay) and steps=32 halves per-iter train time — 6 would double gate overhead
+# share. Comment above predates the 512-sim gate (was written at 320).
+eval_every = 12
+eval.n_games = 100
+eval.n_sims = 512
+eval.move_cap = 200
+# Both roles race optimally once walls are gone (game already decided there).
+eval.race_shortcut = true
+gating.win_threshold = 0.52
+gating.min_games = 60
+# SPRT early termination: stop the gate as soon as the GSPRT LLR crosses ±2.94
+# (H0 p=0.5 vs H1 p=0.60; boundary ~= the 0.55 threshold). Clear verdicts settle
+# in ~a third of the games; exhaustion falls back to the threshold rule.
+gating.sprt = true
+# eval book RESTORED 2026-07-14 22:40: the start-pos-only gate (removed 13:35 same
+# day) let the lineage select single-opening trap nets — a45d swept every anchor
+# 0.75-0.91 head-to-head yet scored 2-8 vs Ka. 100 games from ONE position are
+# ~50 correlated pairs; book openings are the diversity veto. Costs promo rate
+# (book gate under-reads some honest challengers) but under-promotion is safe,
+# trap-promotion is not. Sentinel remains the external truth.
+eval.opening_book_path = runs/openings/combined_openings.jsonl
+eval.opening_filter = uniform
+selfplay.opening_book_path = runs/openings/combined_openings.jsonl
+selfplay.opening_book_prob = 0.25

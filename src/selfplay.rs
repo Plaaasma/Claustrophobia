@@ -410,6 +410,102 @@ pub fn sample_action_by_temperature(
     argmax_visits(visit_counts)
 }
 
+/// Argmax over policy PROBABILITIES — the probability-space mirror of
+/// [`argmax_visits`]: strict `>` keeps the FIRST entry on exact ties, i.e.
+/// the lowest action index under the ascending convention search-derived
+/// policies use. Draws NO rng.
+fn argmax_policy(policy: &[(usize, f32)]) -> usize {
+    let mut best_action = usize::MAX;
+    let mut best_p = f64::NEG_INFINITY;
+    for &(action, p) in policy {
+        if (p as f64) > best_p {
+            best_p = p as f64;
+            best_action = action;
+        }
+    }
+    best_action
+}
+
+/// Sample a root action from a POLICY DISTRIBUTION (probabilities, not visit
+/// counts) at temperature `tau` — the probability-space analogue of
+/// [`sample_action_by_temperature`], used by the completed-Q target mode
+/// (`QUORIDOR_GUMBEL_TARGETS`, see `selfgame::gumbel_targets_m`) where the
+/// self-play move must be drawn from `run_gumbel_root`'s improved policy with
+/// the SAME exploration semantics the visit sampler gives the classic path.
+/// The sampling distribution is `P(a) ∝ p(a)^(1/tau)` over the positive-mass
+/// actions (a `p == 0` action has weight exactly 0 and can never be chosen),
+/// via the same max-shifted log-sum-exp as the visit sampler (`p^(1/tau)`
+/// underflows/overflows just as badly as `N^(1/tau)` at cold `tau`).
+///
+/// ## Branches & determinism
+/// - `tau <= ` [`TAU_ARGMAX_EPS`]: deterministic argmax ([`argmax_policy`]),
+///   draws NO rng.
+/// - all `p <= 0` (degenerate/empty-mass input): argmax fallback, draws NO rng.
+/// - otherwise: exactly ONE [`next_open_unit`] draw drives the cumulative pick.
+///
+/// Panics on an empty `policy` (a searched root always has legal actions).
+pub fn sample_policy_by_temperature(
+    policy: &[(usize, f32)],
+    tau: f64,
+    rng: &mut Rng,
+) -> usize {
+    assert!(
+        !policy.is_empty(),
+        "sample_policy_by_temperature: empty policy"
+    );
+    if tau <= TAU_ARGMAX_EPS {
+        // tau -> 0: collapse to deterministic argmax. No rng consumed.
+        return argmax_policy(policy);
+    }
+    let inv_tau = 1.0 / tau;
+    // log_w_i = (1/tau) * ln(p_i); a zero-mass action has weight 0 == log -inf.
+    let mut logs: Vec<f64> = Vec::with_capacity(policy.len());
+    let mut max_l = f64::NEG_INFINITY;
+    for &(_, p) in policy {
+        let l = if p > 0.0 {
+            inv_tau * (p as f64).ln()
+        } else {
+            f64::NEG_INFINITY
+        };
+        if l > max_l {
+            max_l = l;
+        }
+        logs.push(l);
+    }
+    if !max_l.is_finite() {
+        // Every action zero-mass: nothing to sample. No rng consumed.
+        return argmax_policy(policy);
+    }
+    // Exponentiate the max-shifted logs in place: p==0 -> exactly 0.0, p_max -> 1.0.
+    let mut total = 0.0_f64;
+    for l in logs.iter_mut() {
+        *l = if l.is_finite() { (*l - max_l).exp() } else { 0.0 };
+        total += *l;
+    }
+    if !(total > 0.0) || !total.is_finite() {
+        // Defensive: total is normally >= 1.0 (the max-shifted peak is exp(0)=1).
+        return argmax_policy(policy);
+    }
+    let target = next_open_unit(rng) * total; // in (0, total), open
+    let mut acc = 0.0_f64;
+    for (i, &(action, _)) in policy.iter().enumerate() {
+        acc += logs[i];
+        if target < acc {
+            // First crossing. A zero-weight action contributes nothing to `acc`,
+            // so `target < acc` can never first-cross AT it — it is never chosen.
+            return action;
+        }
+    }
+    // Floating-point fall-through (target ~ total): return the highest-index
+    // positive-mass action, mirroring the visit sampler's fall-through.
+    for &(action, p) in policy.iter().rev() {
+        if p > 0.0 {
+            return action;
+        }
+    }
+    argmax_policy(policy)
+}
+
 // ====================================================================== //
 // Resignation.
 // ====================================================================== //
@@ -631,6 +727,76 @@ mod tests {
                 sample_action_by_temperature(&vc, 1.0, &mut r2)
             );
         }
+    }
+
+    // --- 8b. policy-distribution sampler (completed-Q target mode) --------- //
+    /// [`sample_policy_by_temperature`] must mirror the visit sampler's
+    /// contract on a probability input: tau=1 reproduces the distribution,
+    /// zero-mass actions are never chosen, tau<=eps is deterministic argmax
+    /// (lowest-index tie-break) drawing NO rng, and equal seeds sample equal
+    /// actions.
+    #[test]
+    fn policy_temperature_semantics() {
+        let pol = [(0usize, 0.0f32), (1, 0.1), (2, 0.3), (3, 0.6)];
+        let mut rng = Rng::new(0x60B8E1);
+
+        // (a) tau = 1.0: P(a) = p(a); zero-mass action 0 EXACTLY never.
+        let draws = 100_000usize;
+        let mut counts = [0usize; 4];
+        for _ in 0..draws {
+            counts[sample_policy_by_temperature(&pol, 1.0, &mut rng)] += 1;
+        }
+        assert_eq!(counts[0], 0, "tau=1: zero-mass action 0 must never be sampled");
+        let expected = [0.0, 0.1, 0.3, 0.6];
+        for a in 0..4 {
+            let f = counts[a] as f64 / draws as f64;
+            assert!(
+                (f - expected[a]).abs() < 0.02,
+                "tau=1: action {a} freq {f} not within 0.02 of {}",
+                expected[a]
+            );
+        }
+
+        // (b) tau <= eps: argmax every draw, and NO rng consumed (the rng
+        // must advance identically to a fresh same-seed rng afterwards).
+        let mut r_argmax = Rng::new(0xFEED);
+        for _ in 0..1_000 {
+            assert_eq!(sample_policy_by_temperature(&pol, 1e-9, &mut r_argmax), 3);
+        }
+        assert_eq!(
+            r_argmax.next_u64(),
+            Rng::new(0xFEED).next_u64(),
+            "argmax branch must draw no rng"
+        );
+
+        // (c) exact-tie argmax keeps the FIRST entry (strict `>`, the exact
+        // mirror of `argmax_visits` — lowest action index under the ascending
+        // convention search results use).
+        let tie = [(1usize, 0.5f32), (4, 0.5)];
+        assert_eq!(sample_policy_by_temperature(&tie, 1e-9, &mut rng), 1);
+
+        // (d) all-zero mass: argmax fallback (first entry), no rng.
+        let dead = [(3usize, 0.0f32), (7, 0.0)];
+        for _ in 0..100 {
+            assert_eq!(sample_policy_by_temperature(&dead, 1.0, &mut rng), 3);
+        }
+
+        // (e) determinism: equal seeds, equal draws.
+        let mut r1 = Rng::new(0xABC123);
+        let mut r2 = Rng::new(0xABC123);
+        for _ in 0..1_000 {
+            assert_eq!(
+                sample_policy_by_temperature(&pol, 0.7, &mut r1),
+                sample_policy_by_temperature(&pol, 0.7, &mut r2)
+            );
+        }
+    }
+
+    // --- 8c. empty policy panics (guard) ----------------------------------- //
+    #[test]
+    #[should_panic(expected = "empty policy")]
+    fn policy_temperature_empty_panics() {
+        sample_policy_by_temperature(&[], 1.0, &mut Rng::new(1));
     }
 
     // --- 9. schedule ------------------------------------------------------ //

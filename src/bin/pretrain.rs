@@ -78,6 +78,9 @@ fn main() {
             min_lr: 1e-5,
         },
         device: select_device(),
+        // Run-level plane count (QUORIDOR_PLANES: 16|20) — set 20 to pretrain a
+        // v20 template on a reencode20'd corpus; batch stride is asserted.
+        planes: quoridor::planes_from_env(),
         ..Default::default()
     };
     let mut trainer = Trainer::load(&template, cfg).expect("template load");

@@ -14,6 +14,13 @@ tch = { version = "0.23", optional = true } # 0.23 -> libtorch 2.10 == pip torch
 # evaluated and intentionally omitted — std threads + crossbeam suffice and keep
 # the `nn` dep surface minimal.
 crossbeam-channel = { version = "0.5", optional = true }
+# ONNX Runtime inference backend (`nn-ort`) — the Windows counterpart to the
+# Linux-only TRT shim. `load-dynamic` = zero link-time libs: ORT_DYLIB_PATH
+# points at the onnxruntime.dll already on the box (the ka/winenv
+# onnxruntime_gpu wheel) and the CUDA EP registers at session build. Runs the
+# SAME acceptance-gated ONNX (export_trt_onnx.py: fp16 trunk + in-graph masked
+# softmax) as the Spark TRT plans.
+ort = { version = "=2.0.0-rc.10", optional = true, default-features = false, features = ["load-dynamic", "cuda"] }
 
 [features]
 default = []
@@ -49,6 +56,11 @@ nn-sm121 = ["nn"]
 # fallback on any create failure. Self-play/eval inference only — the trainer
 # NEVER uses TRT.
 nn-trt = ["nn", "dep:cc"]
+# Opt-in ONNX Runtime inference backend (src/nn_ort.rs — pure Rust, no shim).
+# Selected at runtime by QUORIDOR_BACKEND=ort + QUORIDOR_ORT_MODEL=<model.onnx>
+# (+ ORT_DYLIB_PATH=<onnxruntime.dll>), with automatic tch fallback on any
+# create failure. Self-play/eval inference only — training stays tch.
+nn-ort = ["nn", "dep:ort"]
 
 # `cc` is compiled ONLY when `nn-tf32` is selected (optional build-dependency).
 [build-dependencies]
@@ -90,6 +102,11 @@ required-features = ["nn"] # MCTS throughput benchmark (pure-tree / single-searc
 name = "probe_eval"
 path = "src/bin/probe_eval.rs"
 required-features = ["nn"] # standalone gate probe (openings configurable)
+
+[[bin]]
+name = "pool_probe"
+path = "src/bin/pool_probe.rs"
+required-features = ["nn"] # AUDIT (runs/audit_aug11): anchor-pool rung replica + diversity instrumentation
 
 [[bin]]
 name = "train"
@@ -145,6 +162,15 @@ name = "trt_accept"
 path = "src/bin/trt_accept.rs"
 required-features = ["nn-trt"] # TRT engine acceptance gate: N=8192 masked-argmax vs tch fp32 (Spark-only)
 
+[[bin]]
+name = "dump_calib"
+path = "src/bin/dump_calib.rs" # std-only: INT8 calibration sample (encoded states + masks)
+
+[[bin]]
+name = "ort_accept"
+path = "src/bin/ort_accept.rs"
+required-features = ["nn-ort"] # ORT backend acceptance gate + throughput read (Windows TRT-twin)
+
 # Tuned for raw speed. panic=abort removes unwinding tables from the hot
 # get_unchecked/index sites. Cargo automatically rebuilds the test/bench
 # harness with panic=unwind, so `cargo test --release` still works.
@@ -153,3 +179,40 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+[[bin]]
+name = "pns"
+path = "src/bin/pns.rs" # std-only: proof-number search (soft-solve program part 2)
+
+[[bin]]
+name = "mcgs_ab"
+path = "src/bin/mcgs_ab.rs"
+required-features = ["nn"] # MCGS-vs-tree A/B match driver (same net + sims both sides; argmax)
+
+[[bin]]
+name = "human_shards"
+path = "src/bin/human_shards.rs" # std-only: barricade archive -> Elo-band imitation shards (task #44)
+
+[[bin]]
+name = "sims_ladder"
+path = "src/bin/sims_ladder.rs"
+required-features = ["nn"] # distance-to-ceiling doubling ladder (self-play N vs 2N sims)
+
+[[bin]]
+name = "reencode20"
+path = "src/bin/reencode20.rs" # std-only: 16-plane -> 20-plane corpus re-encoder (planes probe)
+
+[[bin]]
+name = "planes_gauntlet"
+path = "src/bin/planes_gauntlet.rs"
+required-features = ["nn"] # 16p vs 20p probe-net gauntlet (throwaway harness)
+
+[[bin]]
+name = "annot2s"
+path = "src/bin/annot2s.rs"
+required-features = ["nn"] # 2-sims loss annotator (throwaway forensics harness)
+
+[[bin]]
+name = "probe2s"
+path = "src/bin/probe2s.rs"
+required-features = ["nn"] # 2-sims blunder probe (throwaway forensics harness)

@@ -107,6 +107,8 @@ fn main() {
         move_cap,
         // Wall-less-race shortcut for the standalone driver: on via QUORIDOR_RACE=1.
         race_shortcut: std::env::var("QUORIDOR_RACE").ok().as_deref() == Some("1"),
+        // symmetric sims for the standalone driver (probe_eval exposes the override)
+        challenger_n_sims: 0,
     };
     let gcfg = GatingConfig {
         win_threshold: threshold,

@@ -43,8 +43,8 @@ use std::path::{Path, PathBuf};
 use quoridor::nn::select_device;
 use quoridor::train::{TrainConfig, Trainer};
 use quoridor::{
-    encode_into, join_bridge, legal_mask, make_sink, random_state, read_samples, spawn_bridge_if_enabled,
-    EventBuilder, GameState, ReplayBuffer, Rng, Sample, ACTION_COUNT, TENSOR_LEN,
+    join_bridge, legal_mask, make_sink, planes_from_env, random_state, read_samples,
+    spawn_bridge_if_enabled, EventBuilder, GameState, ReplayBuffer, Rng, Sample, ACTION_COUNT,
 };
 
 /// The canonical inference net every `nn.rs` gate loads — never overwritten by a
@@ -65,8 +65,9 @@ fn env_str(key: &str, default: &str) -> String {
 
 /// Build a tiny synthetic overfit buffer: a handful of real positions with EXACT
 /// one-hot policy targets and strictly-interior value targets, so the driver still
-/// demonstrates a loss → ~0 overfit when no self-play data exists.
-fn synthetic_buffer(seed: u64, n: usize) -> ReplayBuffer {
+/// demonstrates a loss → ~0 overfit when no self-play data exists. Encodes at the
+/// run's plane count (QUORIDOR_PLANES) so the fallback matches the loaded net.
+fn synthetic_buffer(seed: u64, n: usize, planes: usize) -> ReplayBuffer {
     let mut rng = Rng::new(seed);
     let mut buf = ReplayBuffer::new(n.max(1));
     for _ in 0..n {
@@ -85,21 +86,12 @@ fn synthetic_buffer(seed: u64, n: usize) -> ReplayBuffer {
             // start position so the one-hot pick below cannot index an empty set.
             s = GameState::start();
         }
-        let mut state = [0.0f32; TENSOR_LEN];
-        encode_into(&s, &mut state);
         let mask = legal_mask(&s);
         let legal: Vec<usize> = (0..ACTION_COUNT).filter(|&i| mask[i]).collect();
         let a = legal[rng.below(legal.len() as u32) as usize];
-        let mut policy = [0.0f32; ACTION_COUNT];
-        policy[a] = 1.0;
-        let value = (rng.below(1801) as f32 / 1000.0) - 0.9; // [-0.9, 0.9]
-        buf.push(Sample {
-            state,
-            policy,
-            player: s.side,
-            value,
-            aux: [0.0; 2],
-        });
+        let mut sample = Sample::record_planes(&s, &[(a, 1.0)], planes);
+        sample.value = (rng.below(1801) as f32 / 1000.0) - 0.9; // [-0.9, 0.9]
+        buf.push(sample);
     }
     buf
 }
@@ -122,6 +114,9 @@ fn main() {
     let mut ckpt = env_str("QUORIDOR_CKPT", "python/artifacts/model_trained.pt");
 
     let device = select_device();
+    // RUN-LEVEL plane count (QUORIDOR_PLANES: 16|20) — must match the loaded
+    // net's input width AND the data's stride (asserted at batch_tensors).
+    let planes = planes_from_env();
 
     // ---- data -> ReplayBuffer, or a synthetic overfit fallback. ----
     let mut synthetic = false;
@@ -139,7 +134,7 @@ fn main() {
                 "no usable data at {data_dir}/{prefix}_*.bin — \
                  overfitting a synthetic batch so the driver still runs"
             );
-            synthetic_buffer(seed, 8)
+            synthetic_buffer(seed, 8, planes)
         }
     };
 
@@ -149,6 +144,7 @@ fn main() {
         lr,
         weight_decay: if synthetic { 0.0 } else { wd },
         device,
+        planes,
         ..TrainConfig::default()
     };
 

@@ -45,6 +45,12 @@ fn main() {
     }
     samples.truncate(n_want);
     assert!(!samples.is_empty(), "no samples found under {corpus}");
+    // The stdout header advertises a fixed 16-plane stride; refuse 20p shards
+    // rather than mislabeling them for the Python consumer.
+    assert!(
+        samples.iter().all(|s| s.state.len() == TENSOR_LEN),
+        "dump_mirror only supports 16-plane corpora (got a 20p shard)"
+    );
 
     let n = samples.len();
     let mut buf: Vec<u8> = Vec::with_capacity(n * (TENSOR_LEN + ACTION_COUNT) * 2 * 4);

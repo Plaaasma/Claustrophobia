@@ -10,6 +10,10 @@
 //!   QUORIDOR_BOOK        opening book jsonl; EMPTY/unset = standard start
 //!   QUORIDOR_SEED        master seed             (default 20260708)
 //!   QUORIDOR_SP_WORKERS / QUORIDOR_SP_BATCH_L    (default 16 / 8)
+//!   QUORIDOR_CHAMPION_PLANES / QUORIDOR_CHALLENGER_PLANES
+//!                        per-side input planes for CROSS-PLANE matches (e.g. a
+//!                        16-plane anchor vs a 20-plane challenger); 0/unset =
+//!                        the QUORIDOR_PLANES-seeded default. tch backend only.
 //!   QUORIDOR_BACKEND=trt + QUORIDOR_TRT_ENGINE   TRT champion plan (challenger
 //!                        plan is built+gated per run, exactly like the trainer
 //!                        gate; any failure -> both nets tch, never mixed)
@@ -48,9 +52,13 @@ fn main() {
         s
     };
 
+    // QUORIDOR_NSIMS_CHALLENGER: per-side budget for EQUAL-WALL-CLOCK matches
+    // between nets of different speeds (0/unset = symmetric n_sims).
+    let challenger_n_sims = env_u("QUORIDOR_NSIMS_CHALLENGER", 0) as u32;
     let cfg = EvalConfig {
         n_games: games,
         n_sims,
+        challenger_n_sims,
         move_cap,
         ..Default::default()
     };
@@ -72,17 +80,22 @@ fn main() {
             }
             None => {
                 eprintln!("backend = tch (both nets)");
-                let ce = quoridor::nn::TchEvaluator::with_config_capacity(
-                    &champion, device, false, b_max,
-                )
-                .expect("champion load");
-                let le = quoridor::nn::TchEvaluator::with_config_capacity(
-                    &challenger,
-                    device,
-                    false,
-                    b_max,
-                )
-                .expect("challenger load");
+                let champ_planes = env_u("QUORIDOR_CHAMPION_PLANES", 0) as usize;
+                let chall_planes = env_u("QUORIDOR_CHALLENGER_PLANES", 0) as usize;
+                let load = |path: &str, planes: usize, who: &str| {
+                    if planes == 0 {
+                        quoridor::nn::TchEvaluator::with_config_capacity(
+                            path, device, false, b_max,
+                        )
+                    } else {
+                        eprintln!("{who}: explicit {planes} planes");
+                        quoridor::nn::TchEvaluator::with_config_capacity_planes(
+                            path, device, false, b_max, planes,
+                        )
+                    }
+                };
+                let ce = load(&champion, champ_planes, "champion").expect("champion load");
+                let le = load(&challenger, chall_planes, "challenger").expect("challenger load");
                 (
                     BatchingServer::new(ce, Duration::from_micros(500)),
                     BatchingServer::new(le, Duration::from_micros(500)),

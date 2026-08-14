@@ -18,6 +18,9 @@
 //! runner that PRODUCES these samples lives in [`crate::selfgame`].
 
 use crate::bitboard::flood_step;
+use crate::encode::{
+    encode20_into, reconstruct_state, PLANES, PLANES20, PLANE_SIZE, TENSOR_LEN20,
+};
 use crate::{encode_into, GameState, ACTION_COUNT, GOAL, TENSOR_LEN};
 
 use std::fs::File;
@@ -25,11 +28,14 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 /// One self-play training example: a searched position plus its policy/value
-/// targets. Shapes are type-enforced by the [`TENSOR_LEN`]/[`ACTION_COUNT`] consts.
+/// targets. The policy shape is type-enforced by [`ACTION_COUNT`]; the state
+/// tensor is `planes * 81` f32 with `planes ∈ {16, 20}` — a RUN-LEVEL property
+/// (asserted at construction, carried by the slice length).
 #[derive(Clone)]
 pub struct Sample {
-    /// Canonical CHW encoded state (side-to-move perspective), length [`TENSOR_LEN`].
-    pub state: [f32; TENSOR_LEN],
+    /// Canonical CHW encoded state (side-to-move perspective), length
+    /// [`TENSOR_LEN`] (16-plane) or [`TENSOR_LEN20`] (20-plane wall-saliency).
+    pub state: Box<[f32]>,
     /// MCTS visit-count policy target over the [`ACTION_COUNT`] canonical actions;
     /// `0.0` on every illegal action.
     pub policy: [f32; ACTION_COUNT],
@@ -48,12 +54,27 @@ pub struct Sample {
 }
 
 impl Sample {
-    /// Record a searched position: encode `state`, scatter the (action, prob)
-    /// `policy_pairs` into a zeroed policy vector, copy the side to move. `value`
-    /// is a placeholder `0.0`, set later by [`assign_values`].
+    /// Record a searched position with the CLASSIC 16-plane encoding: encode
+    /// `state`, scatter the (action, prob) `policy_pairs` into a zeroed policy
+    /// vector, copy the side to move. `value` is a placeholder `0.0`, set later
+    /// by [`assign_values`]. Planes-aware call sites use [`Sample::record_planes`].
     pub fn record(state: &GameState, policy_pairs: &[(usize, f32)]) -> Sample {
-        let mut s = [0.0f32; TENSOR_LEN];
-        encode_into(state, &mut s);
+        Sample::record_planes(state, policy_pairs, PLANES)
+    }
+
+    /// [`Sample::record`] with an explicit RUN-LEVEL plane count: `16` encodes
+    /// via [`crate::encode_into`], `20` via [`crate::encode20_into`] (v20
+    /// wall-saliency). Any other value panics loudly — silently defaulting
+    /// would masquerade as a wrong-shape net at first forward. `planes` is
+    /// threaded from config (read once from `planes_from_env()` at generator
+    /// init), never from the env per call.
+    pub fn record_planes(state: &GameState, policy_pairs: &[(usize, f32)], planes: usize) -> Sample {
+        let mut s = vec![0.0f32; planes * PLANE_SIZE].into_boxed_slice();
+        match planes {
+            PLANES => encode_into(state, &mut s),
+            PLANES20 => encode20_into(state, &mut s),
+            other => panic!("Sample::record_planes: planes must be 16 or 20, got {other}"),
+        }
         let mut policy = [0.0f32; ACTION_COUNT];
         for &(a, p) in policy_pairs {
             policy[a] = p;
@@ -66,6 +87,69 @@ impl Sample {
             aux: [0.0; 2],
         }
     }
+
+    /// This sample's plane count, derived from the tensor length (`len / 81`).
+    #[inline]
+    pub fn planes(&self) -> usize {
+        self.state.len() / PLANE_SIZE
+    }
+
+    /// Re-encode a 16-plane sample as its 20-plane (v20 wall-saliency)
+    /// equivalent: invert the canonical tensor back to the board-frame
+    /// [`GameState`] ([`reconstruct_state`]), VALIDATE the reconstruction by
+    /// re-encoding 16p and comparing bit-for-bit against the stored tensor
+    /// (zero tolerance for silent drift — the `reencode20` convention), then
+    /// emit the [`crate::encode20`] tensor. Policy/player/value/aux carry over
+    /// verbatim (the position is identical; only the encoding widens).
+    ///
+    /// Returns `None` for a malformed tensor, a failed bit-exact validation, or
+    /// a sample that is not 16-plane. Backs the trainer's ingest conversion of
+    /// legacy/farm 16p shards into a 20p run.
+    pub fn to_planes20(&self) -> Option<Sample> {
+        if self.state.len() != TENSOR_LEN {
+            return None;
+        }
+        let st = reconstruct_state(&self.state, self.player)?;
+        let mut re16 = [0.0f32; TENSOR_LEN];
+        encode_into(&st, &mut re16);
+        if re16
+            .iter()
+            .zip(self.state.iter())
+            .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            return None; // reconstruction does not round-trip — drop, never guess
+        }
+        let mut s20 = vec![0.0f32; TENSOR_LEN20].into_boxed_slice();
+        encode20_into(&st, &mut s20);
+        Some(Sample {
+            state: s20,
+            policy: self.policy,
+            player: self.player,
+            value: self.value,
+            aux: self.aux,
+        })
+    }
+}
+
+/// Convert a whole shard's samples from 16-plane to 20-plane via
+/// [`Sample::to_planes20`], returning `(converted, dropped)` — `dropped`
+/// counts samples whose reconstruction failed bit-exact validation (matches
+/// `reencode20`'s drop-and-count policy). Samples already 20-plane are passed
+/// through untouched. Used by the trainer's ingest path when the run is 20p
+/// and an external shard is 16p.
+pub fn samples_to_planes20(samples: Vec<Sample>) -> (Vec<Sample>, usize) {
+    let mut out = Vec::with_capacity(samples.len());
+    let mut dropped = 0usize;
+    for s in samples {
+        if s.state.len() == TENSOR_LEN20 {
+            out.push(s);
+        } else if let Some(c) = s.to_planes20() {
+            out.push(c);
+        } else {
+            dropped += 1;
+        }
+    }
+    (out, dropped)
 }
 
 /// The terminal/cap outcome of a self-play game, used to assign value targets.
@@ -227,23 +311,125 @@ pub struct GameMeta {
     pub result: GameResult,
 }
 
+/// The label convention a shard's targets were computed under — the stamp
+/// data_audit S3 demands in every shipped manifest. Six of the audit's top ten
+/// findings were one failure: FOUR conventions landed in one gradient step and
+/// none was recorded in the file. The stamp is taken AS A PARAMETER by
+/// [`write_samples_stamped`] (never read from `std::env` at write time: the
+/// trainer's own self-play reads `production*.kv`, so an env read would stamp
+/// defaults while the knobs are set elsewhere).
+///
+/// The READER tolerates absence ([`read_label_convention`] returns `None` on
+/// legacy shards); enforcement (quarantine on mismatch) is the R1 cert slot,
+/// not this struct.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LabelConvention {
+    /// Value discount γ (`GameConfig::value_discount`).
+    pub gamma: f32,
+    /// Q/Z mixed value target weight (`GameConfig::q_mix`).
+    pub q_mix: f32,
+    /// KataGo forced-playout / policy-pruning k (`GameConfig::forced_k`; 0 = off).
+    pub forced_k: f32,
+    /// Exact oracle labels active (`QUORIDOR_EXACT_LABELS=1`).
+    pub exact_labels: bool,
+    /// Recorded tensor plane count (16 classic | 20 v20).
+    pub planes: usize,
+    /// Full-search simulations per recorded move.
+    pub n_sims: u32,
+    /// Resignation trigger threshold.
+    pub resign_threshold: f64,
+    /// Resign holdout fraction (games played to the natural end).
+    pub playout_fraction: f64,
+    /// Policy-target mode: `"visits"` (the visit-count distribution — every
+    /// legacy shard) or `"completed_q"` (the Gumbel completed-Q improved
+    /// policy — `GameConfig::gumbel_m` / `QUORIDOR_GUMBEL_TARGETS`). BACKWARD
+    /// COMPAT: a stamp missing this field (every pre-completed-Q manifest)
+    /// reads back as `"visits"` — see [`read_label_convention`].
+    pub policy_target: String,
+    /// Search driver that produced the recorded targets: `"tree"` (the
+    /// classic tree search — every legacy shard) or `"mcgs"` (the
+    /// Monte-Carlo GRAPH driver, `QUORIDOR_MCGS_DRIVER=1`). BACKWARD COMPAT:
+    /// a stamp missing this field (every pre-MCGS manifest) reads back as
+    /// `"tree"` — see [`read_label_convention`].
+    pub search_driver: String,
+    /// Short git sha of the writing binary (`QUORIDOR_BUILD_SHA` via build.rs;
+    /// "unknown" on non-git checkouts, e.g. the scp-synced spark boxes).
+    pub git_sha: String,
+}
+
+impl LabelConvention {
+    /// The manifest JSON object for this stamp (hand-formatted, house style).
+    /// `{:?}` on floats is the shortest round-trip repr, so
+    /// [`read_label_convention`] recovers every field bit-exactly.
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"gamma\": {gamma:?}, \"q_mix\": {q_mix:?}, \"forced_k\": {forced_k:?}, \
+             \"exact_labels\": {exact}, \"planes\": {planes}, \"n_sims\": {n_sims}, \
+             \"resign_threshold\": {rt:?}, \"playout_fraction\": {pf:?}, \
+             \"policy_target\": \"{pt}\", \"search_driver\": \"{sd}\", \"git_sha\": \"{sha}\"}}",
+            gamma = self.gamma,
+            q_mix = self.q_mix,
+            forced_k = self.forced_k,
+            exact = self.exact_labels,
+            planes = self.planes,
+            n_sims = self.n_sims,
+            rt = self.resign_threshold,
+            pf = self.playout_fraction,
+            pt = self.policy_target,
+            sd = self.search_driver,
+            sha = self.git_sha,
+        )
+    }
+}
+
 /// Serialize `samples` to `dir` as four flat little-endian blobs plus a JSON
 /// manifest, mirroring the `gen_states` house style (raw `to_le_bytes`, hand-
 /// formatted manifest, no serde). Files written (under `<prefix>_`):
-/// `states.bin` (567 f32/sample), `policies.bin` (140 f32/sample), `values.bin`
-/// (1 f32/sample), `players.bin` (1 u8/sample), `manifest.json`. `metas` describes
-/// the per-game segmentation for the manifest. Returns the sample count written.
+/// `states.bin` (`planes*81` f32/sample — 1296 for 16p, 1620 for 20p),
+/// `policies.bin` (140 f32/sample), `values.bin` (1 f32/sample), `players.bin`
+/// (1 u8/sample), `manifest.json`. `metas` describes the per-game segmentation
+/// for the manifest. The state stride is taken from the samples themselves and
+/// MUST be uniform (asserted) — the run's plane count is a run-level property.
+/// Returns the sample count written.
+///
+/// Legacy seam: delegates to [`write_samples_stamped`] with NO label stamp —
+/// byte-identical manifests for every existing caller. New shard producers
+/// (the farm generator) should stamp.
 pub fn write_samples(
     dir: &Path,
     prefix: &str,
     samples: &[Sample],
     metas: &[GameMeta],
 ) -> std::io::Result<usize> {
+    write_samples_stamped(dir, prefix, samples, metas, None)
+}
+
+/// [`write_samples`] + an optional [`LabelConvention`] stamp in the manifest
+/// (data_audit S3). `None` = byte-identical legacy manifest.
+pub fn write_samples_stamped(
+    dir: &Path,
+    prefix: &str,
+    samples: &[Sample],
+    metas: &[GameMeta],
+    convention: Option<&LabelConvention>,
+) -> std::io::Result<usize> {
     std::fs::create_dir_all(dir)?;
 
-    // states.bin — 567 f32 LE per sample, C-contiguous.
+    // The shard's tensor stride, from the data itself (default 16p when empty).
+    let tensor_len = samples.first().map(|s| s.state.len()).unwrap_or(TENSOR_LEN);
+    assert!(
+        tensor_len == TENSOR_LEN || tensor_len == TENSOR_LEN20,
+        "write_samples: unsupported tensor len {tensor_len} (want {TENSOR_LEN} or {TENSOR_LEN20})"
+    );
+
+    // states.bin — tensor_len f32 LE per sample, C-contiguous.
     let mut sw = BufWriter::new(File::create(dir.join(format!("{prefix}_states.bin")))?);
     for s in samples {
+        assert_eq!(
+            s.state.len(),
+            tensor_len,
+            "write_samples: mixed plane counts in one shard (run-level property violated)"
+        );
         for v in s.state.iter() {
             sw.write_all(&v.to_le_bytes())?;
         }
@@ -300,6 +486,12 @@ pub fn write_samples(
         })
         .collect();
 
+    // Optional label-convention stamp (data_audit S3): its own top-level key,
+    // emitted ONLY when provided so legacy manifests stay byte-identical.
+    let stamp = match convention {
+        Some(c) => format!("\"label_convention\": {},\n", c.to_json()),
+        None => String::new(),
+    };
     let manifest = format!(
         "{{\n\
          \"format\": \"quoridor-selfplay-v2\",\n\
@@ -311,6 +503,7 @@ pub fn write_samples(
          \"tensor_len\": {tl},\n\
          \"state_shape\": [{pl}, 9, 9],\n\
          \"n_actions\": {ac},\n\
+         {stamp}\
          \"value_sign\": \"sample.value is from that sample's own player's \
 perspective (+1 win, -1 loss, 0 draw, +/-score for a goal-distance cap); zero-sum\",\n\
          \"files\": {{\"states\": \"{prefix}_states.bin\", \"policies\": \
@@ -320,9 +513,10 @@ perspective (+1 win, -1 loss, 0 draw, +/-score for a goal-distance cap); zero-su
          }}\n",
         n = samples.len(),
         ng = metas.len(),
-        tl = TENSOR_LEN,
-        pl = crate::PLANES,
+        tl = tensor_len,
+        pl = tensor_len / PLANE_SIZE,
         ac = ACTION_COUNT,
+        stamp = stamp,
         prefix = prefix,
         games = games_json.join(",\n"),
     );
@@ -332,25 +526,125 @@ perspective (+1 win, -1 loss, 0 draw, +/-score for a goal-distance cap); zero-su
     Ok(samples.len())
 }
 
+/// Read the [`LabelConvention`] stamp back out of `<prefix>_manifest.json`.
+///
+/// TOLERANT BY CONTRACT: `None` for a missing manifest, a legacy manifest
+/// without the stamp, or a stamp any field of which fails to parse — the
+/// reader must accept every shard ever written (enforcement/quarantine is the
+/// R1 cert slot, not this function). House-style substring parse, no serde,
+/// mirroring the book loader.
+pub fn read_label_convention(dir: &Path, prefix: &str) -> Option<LabelConvention> {
+    let text = std::fs::read_to_string(dir.join(format!("{prefix}_manifest.json"))).ok()?;
+    let ki = text.find("\"label_convention\"")?;
+    let ob = ki + text[ki..].find('{')?;
+    let cb = ob + text[ob..].find('}')?; // stamp object has no nested braces
+    let obj = &text[ob + 1..cb];
+    // Value of `key` inside the flat stamp object, trimmed, quotes kept.
+    let field = |key: &str| -> Option<&str> {
+        let tag = format!("\"{key}\"");
+        let i = obj.find(&tag)? + tag.len();
+        let rest = obj[i..].trim_start().strip_prefix(':')?.trim_start();
+        let end = rest.find(',').unwrap_or(rest.len());
+        Some(rest[..end].trim())
+    };
+    Some(LabelConvention {
+        gamma: field("gamma")?.parse().ok()?,
+        q_mix: field("q_mix")?.parse().ok()?,
+        forced_k: field("forced_k")?.parse().ok()?,
+        exact_labels: field("exact_labels")?.parse().ok()?,
+        planes: field("planes")?.parse().ok()?,
+        n_sims: field("n_sims")?.parse().ok()?,
+        resign_threshold: field("resign_threshold")?.parse().ok()?,
+        playout_fraction: field("playout_fraction")?.parse().ok()?,
+        // BACKWARD COMPAT: absent on every pre-completed-Q stamp — those
+        // shards were all visit-count targets, so default (never fail) to
+        // "visits" rather than rejecting the whole stamp.
+        policy_target: field("policy_target")
+            .map(|s| s.trim_matches('"').to_string())
+            .unwrap_or_else(|| "visits".to_string()),
+        // BACKWARD COMPAT: absent on every pre-MCGS stamp — those shards
+        // were all tree-search targets, so default (never fail) to "tree"
+        // rather than rejecting the whole stamp.
+        search_driver: field("search_driver")
+            .map(|s| s.trim_matches('"').to_string())
+            .unwrap_or_else(|| "tree".to_string()),
+        git_sha: field("git_sha")?.trim_matches('"').to_string(),
+    })
+}
+
 /// Inverse of [`write_samples`]: read the four blobs back into `Vec<Sample>`. The
 /// sample count is inferred from `values.bin` length / 4 (one f32 per sample), so
 /// no manifest parse is needed. Values come back bit-exact (LE round-trip).
+///
+/// PLANES DETECTION: the shard format has no header, so the state stride is
+/// inferred from record-size divisibility against the known sample count —
+/// `states.bin` must be EXACTLY `n * 1620 * 4` bytes (20-plane) or
+/// `n * 1296 * 4` bytes (16-plane); 1620 is probed first (the `reencode20`
+/// reconstruction convention). Anything else errors loudly (`InvalidData`)
+/// rather than truncating: a torn shard must be retried, never half-read.
+///
+/// EVERY blob is length-checked BEFORE any slicing (data_audit finding 10):
+/// a short `policies`/`players`/`aux` blob used to panic the caller (fatal
+/// under `panic = "abort"` — it killed the trainer's in-RAM window), and an
+/// all-empty shard used to ingest silently as `Ok(0)`. Both are `Err` now, so
+/// the ingest quarantine path handles all five blobs uniformly.
 pub fn read_samples(dir: &Path, prefix: &str) -> std::io::Result<Vec<Sample>> {
     let read_blob = |suffix: &str| -> std::io::Result<Vec<u8>> {
         std::fs::read(dir.join(format!("{prefix}_{suffix}")))
     };
+    let torn = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
     let values_b = read_blob("values.bin")?;
     let states_b = read_blob("states.bin")?;
     let policies_b = read_blob("policies.bin")?;
     let players_b = read_blob("players.bin")?;
     let aux_b = read_blob("aux.bin")?; // v2 format: hard requirement (catches stale generators)
 
+    if values_b.is_empty() || values_b.len() % 4 != 0 {
+        return Err(torn(format!(
+            "{}/{prefix}_values.bin: {} bytes — empty or torn (want a positive multiple of 4)",
+            dir.display(),
+            values_b.len()
+        )));
+    }
     let n = values_b.len() / 4;
+    let tensor_len = if states_b.len() == n * TENSOR_LEN20 * 4 {
+        TENSOR_LEN20
+    } else if states_b.len() == n * TENSOR_LEN * 4 {
+        TENSOR_LEN
+    } else {
+        return Err(torn(format!(
+            "{}/{prefix}_states.bin: {} bytes is neither {n}x{TENSOR_LEN}x4 (16p) nor \
+             {n}x{TENSOR_LEN20}x4 (20p) — torn or foreign shard",
+            dir.display(),
+            states_b.len()
+        )));
+    };
+    if policies_b.len() != n * ACTION_COUNT * 4 {
+        return Err(torn(format!(
+            "{}/{prefix}_policies.bin: {} bytes != {n}x{ACTION_COUNT}x4 — torn shard",
+            dir.display(),
+            policies_b.len()
+        )));
+    }
+    if players_b.len() != n {
+        return Err(torn(format!(
+            "{}/{prefix}_players.bin: {} bytes != {n} — torn shard",
+            dir.display(),
+            players_b.len()
+        )));
+    }
+    if aux_b.len() != n * 2 * 4 {
+        return Err(torn(format!(
+            "{}/{prefix}_aux.bin: {} bytes != {n}x2x4 — torn shard",
+            dir.display(),
+            aux_b.len()
+        )));
+    }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let mut state = [0.0f32; TENSOR_LEN];
+        let mut state = vec![0.0f32; tensor_len].into_boxed_slice();
         for (j, slot) in state.iter_mut().enumerate() {
-            let off = (i * TENSOR_LEN + j) * 4;
+            let off = (i * tensor_len + j) * 4;
             *slot = f32::from_le_bytes(states_b[off..off + 4].try_into().unwrap());
         }
         let mut policy = [0.0f32; ACTION_COUNT];
@@ -382,7 +676,7 @@ mod tests {
 
     fn blank(player: u8) -> Sample {
         Sample {
-            state: [0.0f32; TENSOR_LEN],
+            state: vec![0.0f32; TENSOR_LEN].into_boxed_slice(),
             policy: [0.0f32; ACTION_COUNT],
             player,
             value: 0.0,
@@ -469,6 +763,295 @@ mod tests {
             Some(9),
             "one wall in front of P0 should add exactly one detour step"
         );
+    }
+
+    // --- 4. planes-aware recording + shard round-trip -------------------- //
+
+    /// A searched-looking sample at the given plane count: uniform policy over
+    /// the legal set, tagged value/aux, real encoded state.
+    fn sample_at(s: &GameState, planes: usize, tag: f32) -> Sample {
+        let mask = crate::legal_mask(s);
+        let n = mask.iter().filter(|&&b| b).count().max(1);
+        let p = 1.0 / n as f32;
+        let pairs: Vec<(usize, f32)> =
+            (0..ACTION_COUNT).filter(|&a| mask[a]).map(|a| (a, p)).collect();
+        let mut smp = Sample::record_planes(s, &pairs, planes);
+        smp.value = tag;
+        smp.aux = [tag * 0.5, -tag * 0.25];
+        smp
+    }
+
+    /// record_planes(16) must be byte-identical to the legacy record();
+    /// record_planes(20) must match encode20 exactly.
+    #[test]
+    fn record_planes_matches_encoders() {
+        let mut rng = crate::Rng::new(0x20AD);
+        for _ in 0..40 {
+            let plies = rng.below(50);
+            let s = crate::random_state(&mut rng, plies);
+            let r16 = Sample::record(&s, &[]);
+            let rp16 = Sample::record_planes(&s, &[], PLANES);
+            assert_eq!(r16.state.len(), TENSOR_LEN);
+            assert!(r16.state.iter().zip(rp16.state.iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(r16.state.iter().zip(crate::encode(&s).iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
+            let rp20 = Sample::record_planes(&s, &[], PLANES20);
+            assert_eq!(rp20.planes(), 20);
+            assert!(rp20
+                .state
+                .iter()
+                .zip(crate::encode20(&s).iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
+    /// LabelConvention stamp (data_audit S3): round-trips through the manifest
+    /// field-exact (floats via the shortest round-trip repr), a shard written
+    /// WITHOUT a stamp reads back `None` (legacy tolerance — the reader must
+    /// accept every shard ever written), a malformed stamp degrades to `None`
+    /// rather than erroring, and stamping leaves the blob round-trip intact.
+    #[test]
+    fn label_convention_stamp_round_trips_and_tolerates_absence() {
+        let mut rng = crate::Rng::new(0x57A3);
+        let s = crate::random_state(&mut rng, 12);
+        let samples = vec![sample_at(&s, 20, 0.5)];
+        let metas =
+            [GameMeta { start_index: 0, n_moves: 1, result: GameResult::Win(0) }];
+        let conv = LabelConvention {
+            gamma: 0.995,
+            q_mix: 0.25,
+            forced_k: 2.0,
+            exact_labels: true,
+            planes: 20,
+            n_sims: 3000,
+            resign_threshold: -0.9,
+            playout_fraction: 0.3,
+            policy_target: "completed_q".to_string(),
+            search_driver: "mcgs".to_string(),
+            git_sha: "abc123def456".to_string(),
+        };
+        let dir = std::env::temp_dir().join(format!("quoridor_stamp_{}", std::process::id()));
+
+        // Stamped: round-trips exactly; blobs unaffected.
+        let n = write_samples_stamped(&dir, "selfplay", &samples, &metas, Some(&conv))
+            .expect("write stamped shard");
+        assert_eq!(n, 1);
+        let back = read_label_convention(&dir, "selfplay").expect("stamp present");
+        assert_eq!(back, conv, "stamp must round-trip field-exact");
+        assert_eq!(read_samples(&dir, "selfplay").expect("blobs intact").len(), 1);
+
+        // LEGACY STAMP (pre-completed-Q): a manifest whose stamp LACKS the
+        // policy_target field must still parse, defaulting to "visits" — the
+        // reader accepts every shard ever written. Simulate by stripping the
+        // field from the just-written manifest.
+        let mpath = dir.join("selfplay_manifest.json");
+        let text = std::fs::read_to_string(&mpath).expect("read manifest");
+        let stripped = text.replace("\"policy_target\": \"completed_q\", ", "");
+        assert_ne!(text, stripped, "strip must remove the written field");
+        std::fs::write(&mpath, &stripped).expect("write legacy-stamp manifest");
+        let legacy = read_label_convention(&dir, "selfplay")
+            .expect("legacy stamp without policy_target must still parse");
+        assert_eq!(legacy.policy_target, "visits", "missing field defaults to visits");
+        let mut expect = conv.clone();
+        expect.policy_target = "visits".to_string();
+        assert_eq!(legacy, expect, "every OTHER field must survive the legacy parse");
+
+        // LEGACY STAMP (pre-MCGS): the same contract for search_driver — a
+        // stamp lacking the field must parse, defaulting to "tree".
+        let stripped2 = stripped.replace("\"search_driver\": \"mcgs\", ", "");
+        assert_ne!(stripped, stripped2, "strip must remove the written field");
+        std::fs::write(&mpath, &stripped2).expect("write pre-mcgs-stamp manifest");
+        let legacy2 = read_label_convention(&dir, "selfplay")
+            .expect("legacy stamp without search_driver must still parse");
+        assert_eq!(legacy2.search_driver, "tree", "missing field defaults to tree");
+        let mut expect2 = expect.clone();
+        expect2.search_driver = "tree".to_string();
+        assert_eq!(legacy2, expect2, "every OTHER field must survive the legacy parse");
+
+        // Legacy (unstamped): reader tolerates absence — `None`, no error.
+        write_samples(&dir, "selfplay", &samples, &metas).expect("write legacy shard");
+        assert_eq!(read_label_convention(&dir, "selfplay"), None, "legacy shard => None");
+        // Missing manifest entirely => None.
+        std::fs::remove_file(dir.join("selfplay_manifest.json")).expect("rm manifest");
+        assert_eq!(read_label_convention(&dir, "selfplay"), None, "no manifest => None");
+        // Malformed stamp (unparseable field) degrades to None, never panics.
+        std::fs::write(
+            dir.join("selfplay_manifest.json"),
+            "{\"label_convention\": {\"gamma\": \"soup\"}}",
+        )
+        .expect("write malformed");
+        assert_eq!(read_label_convention(&dir, "selfplay"), None, "malformed => None");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FOCUSED ROUND-TRIP (deploy blocker test): record N samples at planes=20
+    /// through the Sample/shard writer, read back, byte-identical — and the
+    /// reader must auto-detect the 20-plane stride with no manifest.
+    #[test]
+    fn shard_roundtrip_20p_byte_identical() {
+        let mut rng = crate::Rng::new(0x20F1);
+        let states: Vec<GameState> = (0..24)
+            .map(|_| {
+                let plies = rng.below(40);
+                crate::random_state(&mut rng, plies)
+            })
+            .collect();
+        let samples: Vec<Sample> = states
+            .iter()
+            .enumerate()
+            .map(|(i, s)| sample_at(s, 20, (i as f32 - 12.0) / 12.0))
+            .collect();
+        let metas = [GameMeta { start_index: 0, n_moves: samples.len(), result: GameResult::Win(0) }];
+        let dir = std::env::temp_dir().join(format!("quoridor_rt20_{}", std::process::id()));
+        let n = write_samples(&dir, "selfplay", &samples, &metas).expect("write 20p shard");
+        assert_eq!(n, samples.len());
+        let back = read_samples(&dir, "selfplay").expect("read 20p shard");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back.len(), samples.len());
+        for (o, b) in samples.iter().zip(&back) {
+            assert_eq!(b.state.len(), TENSOR_LEN20, "reader must detect the 20p stride");
+            assert!(o.state.iter().zip(b.state.iter()).all(|(x, y)| x.to_bits() == y.to_bits()));
+            assert!(o.policy.iter().zip(b.policy.iter()).all(|(x, y)| x.to_bits() == y.to_bits()));
+            assert_eq!(o.value.to_bits(), b.value.to_bits());
+            assert_eq!(o.player, b.player);
+            assert_eq!(o.aux[0].to_bits(), b.aux[0].to_bits());
+            assert_eq!(o.aux[1].to_bits(), b.aux[1].to_bits());
+        }
+    }
+
+    /// INGEST-CONVERSION test: write a 16p shard, run the conversion path
+    /// (read + samples_to_planes20), and verify the 20p output re-encodes to
+    /// exactly encode20 of the reconstructed states — with zero drops on clean
+    /// data and all targets carried through verbatim.
+    #[test]
+    fn ingest_conversion_16p_shard_to_20p() {
+        let mut rng = crate::Rng::new(0x16_20);
+        let states: Vec<GameState> = (0..24)
+            .map(|_| {
+                let plies = rng.below(40);
+                crate::random_state(&mut rng, plies)
+            })
+            .collect();
+        let samples: Vec<Sample> = states
+            .iter()
+            .enumerate()
+            .map(|(i, s)| sample_at(s, 16, i as f32 / 24.0))
+            .collect();
+        let metas = [GameMeta { start_index: 0, n_moves: samples.len(), result: GameResult::Win(1) }];
+        let dir = std::env::temp_dir().join(format!("quoridor_ing16_{}", std::process::id()));
+        write_samples(&dir, "selfplay", &samples, &metas).expect("write 16p shard");
+        let back = read_samples(&dir, "selfplay").expect("read 16p shard");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(back.iter().all(|s| s.state.len() == TENSOR_LEN));
+
+        let (conv, dropped) = samples_to_planes20(back);
+        assert_eq!(dropped, 0, "clean self-recorded data must convert without drops");
+        assert_eq!(conv.len(), states.len());
+        for ((c, s), o) in conv.iter().zip(&states).zip(&samples) {
+            // The converted tensor IS encode20 of the reconstructed state — and
+            // the reconstruction is validated bit-exact inside to_planes20, so
+            // comparing against encode20(original state) closes the loop.
+            let e20 = crate::encode20(s);
+            assert_eq!(c.state.len(), TENSOR_LEN20);
+            assert!(c.state.iter().zip(e20.iter()).all(|(x, y)| x.to_bits() == y.to_bits()));
+            // Targets carry through verbatim.
+            assert!(o.policy.iter().zip(c.policy.iter()).all(|(x, y)| x.to_bits() == y.to_bits()));
+            assert_eq!(o.value.to_bits(), c.value.to_bits());
+            assert_eq!(o.player, c.player);
+        }
+
+        // Already-20p samples pass through samples_to_planes20 untouched.
+        let twenty: Vec<Sample> = states.iter().map(|s| sample_at(s, 20, 0.5)).collect();
+        let (through, d2) = samples_to_planes20(twenty.clone());
+        assert_eq!(d2, 0);
+        for (a, b) in twenty.iter().zip(&through) {
+            assert!(a.state.iter().zip(b.state.iter()).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+
+    /// SHORT-READ GUARDS (data_audit finding 10): a shard with ANY of its five
+    /// blobs truncated — by one byte or to empty — must come back `Err`, never
+    /// panic (under `panic = "abort"` a slice OOB killed the whole trainer and
+    /// its in-RAM window) and never a silent `Ok`. An all-empty shard (the
+    /// `Ok(0 samples)` hole) must also be `Err`.
+    #[test]
+    fn read_samples_rejects_truncated_and_empty_blobs() {
+        use std::fs::OpenOptions;
+
+        let blobs = [
+            "selfplay_states.bin",
+            "selfplay_policies.bin",
+            "selfplay_values.bin",
+            "selfplay_players.bin",
+            "selfplay_aux.bin",
+        ];
+        let write_shard = |tag: &str| -> std::path::PathBuf {
+            let mut rng = crate::Rng::new(0x7042);
+            let states: Vec<GameState> = (0..8)
+                .map(|_| {
+                    let plies = rng.below(30);
+                    crate::random_state(&mut rng, plies)
+                })
+                .collect();
+            let samples: Vec<Sample> =
+                states.iter().enumerate().map(|(i, s)| sample_at(s, 16, i as f32 / 8.0)).collect();
+            let metas =
+                [GameMeta { start_index: 0, n_moves: samples.len(), result: GameResult::Win(0) }];
+            let dir = std::env::temp_dir()
+                .join(format!("quoridor_trunc_{}_{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            write_samples(&dir, "selfplay", &samples, &metas).expect("write shard");
+            dir
+        };
+
+        // Sanity: the untouched shard reads back fine.
+        let dir = write_shard("ok");
+        assert!(read_samples(&dir, "selfplay").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for blob in blobs {
+            // Truncate by ONE byte -> Err (was: index-OOB panic on
+            // policies/players/aux; only states/values errored).
+            let dir = write_shard("t1");
+            let p = dir.join(blob);
+            let len = std::fs::metadata(&p).expect("blob exists").len();
+            OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .and_then(|f| f.set_len(len - 1))
+                .expect("truncate");
+            assert!(
+                read_samples(&dir, "selfplay").is_err(),
+                "{blob} short by 1 byte must be Err"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // Truncate to EMPTY -> Err.
+            let dir = write_shard("t0");
+            let p = dir.join(blob);
+            OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .and_then(|f| f.set_len(0))
+                .expect("truncate to empty");
+            assert!(read_samples(&dir, "selfplay").is_err(), "empty {blob} must be Err");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // ALL blobs empty (a 0-sample shard) -> Err, not Ok(0).
+        let dir = write_shard("all0");
+        for blob in blobs {
+            OpenOptions::new()
+                .write(true)
+                .open(dir.join(blob))
+                .and_then(|f| f.set_len(0))
+                .expect("truncate all");
+        }
+        assert!(
+            read_samples(&dir, "selfplay").is_err(),
+            "an all-empty shard must be Err, not Ok(0 samples)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- 3. cap_goal_distance_score: sign + symmetry --------------------- //

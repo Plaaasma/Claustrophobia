@@ -49,8 +49,9 @@ use std::sync::Mutex;
 
 use tch::{CModule, Device, IValue, Kind, Tensor};
 
+use crate::encode::{encode20_into, planes_from_env, PLANES, PLANES20, PLANE_SIZE};
 use crate::mcts::{BatchEvaluator, Evaluator};
-use crate::{encode_into, legal_mask_into, GameState, ACTION_COUNT, PLANES, TENSOR_LEN};
+use crate::{encode_into, legal_mask_into, GameState, ACTION_COUNT};
 
 /// Default maximum batch the reused buffers are sized for (the server drains at
 /// most this many leaves per forward). Overridable via [`TchEvaluator::with_config_capacity`].
@@ -78,10 +79,17 @@ pub struct DeviceConfig {
     pub double_buffer: bool,
     /// Largest batch the reused pinned host / device buffers are sized for.
     pub b_max: usize,
+    /// Input plane count this instance encodes/forwards: 16 (classic encoding)
+    /// or 20 (v20 wall-saliency). PER-INSTANCE, never a process global — one
+    /// process may serve a 20-plane champion and a 16-plane anchor at once.
+    /// Validated at construction; default 16. `QUORIDOR_PLANES` seeds only the
+    /// DEFAULT in the env-reading constructors (`new` / `with_config*`);
+    /// explicit-planes call sites are never affected by it.
+    pub planes: usize,
 }
 
 impl DeviceConfig {
-    /// The CPU configuration: everything off, fp32, default capacity.
+    /// The CPU configuration: everything off, fp32, default capacity, 16 planes.
     pub fn cpu() -> Self {
         DeviceConfig {
             fp16: false,
@@ -89,6 +97,7 @@ impl DeviceConfig {
             cuda_graph: false,
             double_buffer: false,
             b_max: DEFAULT_B_MAX,
+            planes: PLANES,
         }
     }
 }
@@ -100,10 +109,10 @@ impl DeviceConfig {
 /// anyway, so serializing here is free and also keeps the non-reentrant module
 /// forward safe.
 struct Scratch {
-    /// `(b_max,7,9,9)` f32 host buffer, pinned on CUDA, that states encode
+    /// `(b_max,planes,9,9)` f32 host buffer, pinned on CUDA, that states encode
     /// directly into — removes the per-call `vec` + `from_slice` allocation.
     host_buf: Tensor,
-    /// `(b_max,7,9,9)` f32 device buffer reused as the H2D destination (CUDA).
+    /// `(b_max,planes,9,9)` f32 device buffer reused as the H2D destination (CUDA).
     dev_buf: Option<Tensor>,
     /// `(b_max,140)` Bool host buffer, pinned on CUDA: `true` == illegal action.
     mask_host: Tensor,
@@ -235,6 +244,8 @@ mod pipe_ffi {
             channels_last: c_int,
             double_buffer: c_int,
             try_graph: c_int,
+            planes: c_int,
+            actions: c_int,
         ) -> *mut c_void;
         pub fn quoridor_pipe_run(
             h: *mut c_void,
@@ -343,6 +354,7 @@ fn base_config(device: Device, cap: Option<(i32, i32)>) -> DeviceConfig {
             cuda_graph: false,
             double_buffer: false,
             b_max: 1024,
+            planes: PLANES,
         },
         // Blackwell (sm_120 / sm_121, GB10): fp16 regresses ~4x and NHWC ~35%
         // here — HOLD fp32 eager, smaller sweet-spot batch. NEVER force
@@ -353,6 +365,7 @@ fn base_config(device: Device, cap: Option<(i32, i32)>) -> DeviceConfig {
             cuda_graph: false,
             double_buffer: false,
             b_max: 256,
+            planes: PLANES,
         },
         // Unknown CUDA arch (or detection failed): conservative fp32 eager. The
         // caller runs the startup auto-tune to find the real optimum.
@@ -367,6 +380,7 @@ fn base_config(device: Device, cap: Option<(i32, i32)>) -> DeviceConfig {
                 cuda_graph: false,
                 double_buffer: false,
                 b_max: DEFAULT_B_MAX,
+                planes: PLANES,
             }
         }
     };
@@ -408,6 +422,10 @@ fn apply_env_overrides(cfg: &mut DeviceConfig) {
         cfg.cuda_graph = false;
         cfg.double_buffer = false;
     }
+    // NOTE: `QUORIDOR_PLANES` is deliberately NOT layered here. It is a DEFAULT
+    // (applied only in the constructors that opt in: `new` / `with_config*`),
+    // never an override — an anchor built with explicit planes=16 must not be
+    // silently re-shaped to 20 by a process-global env var.
 }
 
 impl TchEvaluator {
@@ -426,18 +444,25 @@ impl TchEvaluator {
     /// env overrides, then (on unknown arch or `QUORIDOR_AUTOTUNE=1`) a one-time
     /// startup auto-tune whose winner is itself still overridable by env.
     fn auto_config(path: &str, device: Device) -> Result<DeviceConfig, tch::TchError> {
+        // `new` is a main-net constructor: the plane count defaults from
+        // `QUORIDOR_PLANES` (16 when unset). Explicit-planes call sites use
+        // `with_config_capacity_planes` / `with_device_config` instead.
+        let planes = planes_from_env();
         if !device.is_cuda() {
-            return Ok(DeviceConfig::cpu());
+            let mut cfg = DeviceConfig::cpu();
+            cfg.planes = planes;
+            return Ok(cfg);
         }
         let cap = detect_compute_cap(0);
         let mut cfg = base_config(device, cap);
+        cfg.planes = planes;
         apply_env_overrides(&mut cfg);
 
         let unknown = cap.map_or(true, |(maj, _)| !matches!(maj, 8 | 9 | 12));
         let force = parse_bool_env("QUORIDOR_AUTOTUNE").unwrap_or(false);
         if unknown || force {
             eprintln!("quoridor: startup auto-tune (arch {cap:?}) — timing forward configs");
-            cfg = Self::autotune(path, device, cfg.b_max)?;
+            cfg = Self::autotune(path, device, cfg.b_max, cfg.planes)?;
             // Env overrides remain highest precedence even after auto-tune.
             apply_env_overrides(&mut cfg);
         }
@@ -446,8 +471,8 @@ impl TchEvaluator {
         // sm_8x/9x) rather than discovering it via shifted move/value numerics.
         eprintln!(
             "quoridor: forward config (arch {cap:?}) fp16={} channels_last={} \
-             cuda_graph={} double_buffer={} b_max={}",
-            cfg.fp16, cfg.channels_last, cfg.cuda_graph, cfg.double_buffer, cfg.b_max
+             cuda_graph={} double_buffer={} b_max={} planes={}",
+            cfg.fp16, cfg.channels_last, cfg.cuda_graph, cfg.double_buffer, cfg.b_max, cfg.planes
         );
         Ok(cfg)
     }
@@ -456,7 +481,12 @@ impl TchEvaluator {
     /// fp16-NHWC, fp32-NHWC}` at `b_max`, time a warmed forward, keep the fastest.
     /// The safety net for a future GPU — no code change needed. NHWC candidates
     /// are skipped when the shim is absent.
-    fn autotune(path: &str, device: Device, b_max: usize) -> Result<DeviceConfig, tch::TchError> {
+    fn autotune(
+        path: &str,
+        device: Device,
+        b_max: usize,
+        planes: usize,
+    ) -> Result<DeviceConfig, tch::TchError> {
         let mut candidates = vec![(false, false), (true, false)];
         if HAS_SHIM {
             candidates.push((true, true));
@@ -471,6 +501,7 @@ impl TchEvaluator {
                 cuda_graph: false,
                 double_buffer: false,
                 b_max,
+                planes,
             };
             let ev = Self::with_device_config(path, device, cfg)?;
             let pps = ev.bench_forward(b_max);
@@ -485,6 +516,7 @@ impl TchEvaluator {
         let winner = best.unwrap_or_else(|| {
             let mut c = DeviceConfig::cpu();
             c.b_max = b_max;
+            c.planes = planes;
             c
         });
         eprintln!("quoridor: auto-tune winner {winner:?} ({best_pps:.0} pos/s)");
@@ -502,12 +534,30 @@ impl TchEvaluator {
 
     /// As [`Self::with_config`] but with an explicit `b_max` (the largest batch
     /// the reused pinned host / device buffers are sized for). The cross-game
-    /// batching server picks this to match its drain cap.
+    /// batching server picks this to match its drain cap. The plane count
+    /// defaults from `QUORIDOR_PLANES` (16 when unset) — main-net call sites;
+    /// anchors/opponent nets use [`Self::with_config_capacity_planes`].
     pub fn with_config_capacity(
         path: &str,
         device: Device,
         half: bool,
         b_max: usize,
+    ) -> Result<Self, tch::TchError> {
+        Self::with_config_capacity_planes(path, device, half, b_max, planes_from_env())
+    }
+
+    /// As [`Self::with_config_capacity`] but with an EXPLICIT input plane count
+    /// (16 = classic encoding, 20 = v20 wall-saliency), ignoring
+    /// `QUORIDOR_PLANES`. Planes is PER-INSTANCE: use this for anchor/opponent
+    /// nets so one process can serve mixed-plane nets (e.g. a 20p champion vs a
+    /// frozen 16p anchor). `planes` must be 16 or 20 (validated in
+    /// [`Self::with_device_config`]).
+    pub fn with_config_capacity_planes(
+        path: &str,
+        device: Device,
+        half: bool,
+        b_max: usize,
+        planes: usize,
     ) -> Result<Self, tch::TchError> {
         let cap = if device.is_cuda() {
             detect_compute_cap(0)
@@ -519,6 +569,7 @@ impl TchEvaluator {
         // capability-detected channels_last but honor an explicit env A/B.
         cfg.fp16 = half && device.is_cuda();
         cfg.b_max = b_max;
+        cfg.planes = planes;
         if let Some(b) = parse_bool_env("QUORIDOR_CHANNELS_LAST") {
             cfg.channels_last = b;
         }
@@ -548,6 +599,11 @@ impl TchEvaluator {
         mut cfg: DeviceConfig,
     ) -> Result<Self, tch::TchError> {
         assert!(cfg.b_max >= 1, "b_max must be >= 1");
+        assert!(
+            cfg.planes == PLANES || cfg.planes == PLANES20,
+            "planes must be 16 (classic encoding) or 20 (v20 wall-saliency), got {}",
+            cfg.planes
+        );
         cfg.fp16 = cfg.fp16 && device.is_cuda();
         if !device.is_cuda() || !HAS_SHIM {
             cfg.channels_last = false;
@@ -598,8 +654,9 @@ impl TchEvaluator {
 
         // Reused buffers (kept f32 regardless of fp16; the input is cast to Half
         // per-call AFTER the H2D copy). Host buffers are pinned on CUDA so the
-        // H2D DMA is faster / can be issued non-blocking.
-        let shape = [cfg.b_max as i64, PLANES as i64, 9, 9];
+        // H2D DMA is faster / can be issued non-blocking. Sized for THIS
+        // instance's plane count (16 or 20).
+        let shape = [cfg.b_max as i64, cfg.planes as i64, 9, 9];
         let mshape = [cfg.b_max as i64, ACTION_COUNT as i64];
         let host_cpu = Tensor::zeros(shape, (Kind::Float, Device::Cpu));
         let mask_cpu = Tensor::zeros(mshape, (Kind::Bool, Device::Cpu));
@@ -668,6 +725,8 @@ impl TchEvaluator {
                 cfg.channels_last as std::os::raw::c_int,
                 cfg.double_buffer as std::os::raw::c_int,
                 cfg.cuda_graph as std::os::raw::c_int,
+                cfg.planes as std::os::raw::c_int, // per-instance plane count (16|20)
+                crate::action::ACTION_COUNT as std::os::raw::c_int,
             )
         };
         if h.is_null() {
@@ -720,6 +779,11 @@ impl TchEvaluator {
     /// Whether the forward feeds channels_last (NHWC) input.
     pub fn is_channels_last(&self) -> bool {
         self.cfg.channels_last
+    }
+
+    /// The input plane count this instance encodes/forwards (16 or 20).
+    pub fn planes(&self) -> usize {
+        self.cfg.planes
     }
 
     /// The resolved forward-path configuration.
@@ -821,12 +885,22 @@ impl TchEvaluator {
 
         // ---- encode states + build the (true == illegal) mask into pinned host
         //      buffers (raw pointers; the Tensor storages outlive this scope). --
+        // Plane dispatch is resolved ONCE per call from the per-instance config
+        // (not per state): the row stride and the encode fn follow cfg.planes,
+        // so the 16p path stays byte-identical and 20p rows get the 4 extra
+        // wall-saliency planes.
+        let tensor_len = self.cfg.planes * PLANE_SIZE;
+        let encode_fn: fn(&GameState, &mut [f32]) = match self.cfg.planes {
+            PLANES20 => encode20_into,
+            _ => encode_into, // 16 — validated at construction
+        };
         let host_ptr = sc.host_buf.data_ptr() as *mut f32;
         let mask_ptr = sc.mask_host.data_ptr() as *mut u8;
+        let stage_t0 = encode_stats::maybe_now();
         for (k, s) in states.iter().enumerate() {
             let hrow =
-                unsafe { std::slice::from_raw_parts_mut(host_ptr.add(k * TENSOR_LEN), TENSOR_LEN) };
-            encode_into(s, hrow);
+                unsafe { std::slice::from_raw_parts_mut(host_ptr.add(k * tensor_len), tensor_len) };
+            encode_fn(s, hrow);
             legal_mask_into(s, &mut sc.legal_scratch);
             let mrow = unsafe {
                 std::slice::from_raw_parts_mut(mask_ptr.add(k * ACTION_COUNT), ACTION_COUNT)
@@ -845,6 +919,8 @@ impl TchEvaluator {
                 "no legal actions: a terminal state must never reach the net"
             );
         }
+
+        encode_stats::record_stage(stage_t0, n);
 
         // Output scratch sized up front (the PIPE path writes straight into it).
         sc.probs_host.resize(n * ACTION_COUNT, 0.0);
@@ -962,6 +1038,67 @@ impl TchEvaluator {
             let val = sc.vals_host[k].clamp(-1.0, 1.0);
             out.push((priors, val));
         }
+        encode_stats::record_total(stage_t0, n);
+    }
+}
+
+/// Env-gated (`QUORIDOR_ENCODE_STATS=1`) CPU-share probe for the eval path:
+/// accumulates the wall time of the encode+mask staging loop vs the whole
+/// `eval_into` call and prints the split every ~30s. Zero cost when the env is
+/// unset (a single relaxed load + None). Diagnostic only — drives the
+/// incremental-encoding work; not a production counter.
+mod encode_stats {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static INIT: std::sync::Once = std::sync::Once::new();
+    static STAGE_NS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    static STATES: AtomicU64 = AtomicU64::new(0);
+    static LAST_PRINT: AtomicU64 = AtomicU64::new(0);
+
+    fn enabled() -> bool {
+        INIT.call_once(|| {
+            ENABLED.store(
+                std::env::var("QUORIDOR_ENCODE_STATS").ok().as_deref() == Some("1"),
+                Ordering::Relaxed,
+            );
+        });
+        ENABLED.load(Ordering::Relaxed)
+    }
+
+    pub fn maybe_now() -> Option<Instant> {
+        if enabled() {
+            Some(Instant::now())
+        } else {
+            None
+        }
+    }
+
+    pub fn record_stage(t0: Option<Instant>, n: usize) {
+        if let Some(t0) = t0 {
+            STAGE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            STATES.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_total(t0: Option<Instant>, _n: usize) {
+        let Some(t0) = t0 else { return };
+        let total = TOTAL_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // Print roughly every 30s of accumulated eval wall time.
+        let bucket = total / 30_000_000_000;
+        if bucket != LAST_PRINT.swap(bucket, Ordering::Relaxed) {
+            let stage = STAGE_NS.load(Ordering::Relaxed) as f64;
+            let tot = TOTAL_NS.load(Ordering::Relaxed) as f64;
+            let states = STATES.load(Ordering::Relaxed).max(1);
+            eprintln!(
+                "[encode-stats] staging {:.1}% of eval wall ({:.1} us/state staged, {} states)",
+                100.0 * stage / tot.max(1.0),
+                stage / 1000.0 / states as f64,
+                states
+            );
+        }
     }
 }
 
@@ -990,6 +1127,9 @@ mod tests {
     use std::path::Path;
 
     const MODEL: &str = "python/artifacts/model.pt";
+    /// 20-plane traced checkpoint (distill3 TF-hybrid). Like MODEL, tests that
+    /// need it SKIP when the file is absent (the repo-wide checkpoint-test norm).
+    const MODEL20: &str = "runs/pretrain/distill3_tfhybrid20.pt";
 
     /// Is the checkpoint present? When it is absent this honors
     /// `QUORIDOR_REQUIRE_MODEL=1|true`: a missing model PANICS instead of
@@ -1043,6 +1183,67 @@ mod tests {
             let sum: f32 = priors.iter().map(|&(_, p)| p).sum();
             assert!((sum - 1.0).abs() < 1e-5, "priors sum {sum} != 1");
             assert!((-1.0..=1.0).contains(&value), "value {value} out of range");
+        }
+    }
+
+    /// Planes is a PER-INSTANCE property defaulting to 16: the config default,
+    /// the env default (when `QUORIDOR_PLANES` is unset), and a loaded 16p
+    /// evaluator must all report 16 — and the explicit-planes constructor must
+    /// pin 16 regardless of env.
+    #[test]
+    fn planes_default_is_16() {
+        assert_eq!(DeviceConfig::cpu().planes, 16);
+        assert_eq!(base_config(Device::Cpu, None).planes, 16);
+        if std::env::var_os("QUORIDOR_PLANES").is_none() {
+            assert_eq!(planes_from_env(), 16);
+        }
+        if !model_present() {
+            return;
+        }
+        let ev = TchEvaluator::with_config_capacity_planes(MODEL, Device::Cpu, false, 4, 16)
+            .expect("load cpu 16p");
+        assert_eq!(ev.planes(), 16);
+        assert_eq!(ev.config().planes, 16);
+    }
+
+    /// A planes=20 evaluator over the v20 traced checkpoint must produce a
+    /// legal-move distribution at the start position (policy sums to ~1 over
+    /// exactly the legal set, value in [-1,1]) — the same invariants the 16p
+    /// battery checks. Skips when the 20p checkpoint is absent (repo norm for
+    /// checkpoint-gated tests; see `model_present`).
+    #[test]
+    fn planes20_evaluate_is_legal_distribution() {
+        if !Path::new(MODEL20).exists() {
+            eprintln!("SKIP: {MODEL20} not found — 20-plane checkpoint absent");
+            return;
+        }
+        let ev = TchEvaluator::with_config_capacity_planes(MODEL20, Device::Cpu, false, 8, 20)
+            .expect("load 20p checkpoint");
+        assert_eq!(ev.planes(), 20);
+        let s = GameState::start();
+        let (priors, value) = ev.evaluate(&s);
+        let mask = legal_mask(&s);
+        for &(i, p) in &priors {
+            assert!(mask[i], "prior keyed an illegal action {i}");
+            assert!(p >= 0.0, "prior {i} negative");
+        }
+        let n_legal = mask.iter().filter(|&&b| b).count();
+        assert_eq!(priors.len(), n_legal, "priors must cover exactly the legal set");
+        let sum: f32 = priors.iter().map(|&(_, p)| p).sum();
+        assert!((sum - 1.0).abs() < 1e-4, "priors sum {sum} != 1");
+        assert!((-1.0..=1.0).contains(&value), "value {value} out of range");
+
+        // Mixed-plane coexistence: a 16p net in the SAME process alongside the
+        // 20p one (the champion+anchor serving scenario planes-awareness exists
+        // for). Both must keep their own plane counts and evaluate cleanly.
+        if model_present() {
+            let ev16 = TchEvaluator::with_config_capacity_planes(MODEL, Device::Cpu, false, 8, 16)
+                .expect("load cpu 16p");
+            assert_eq!(ev16.planes(), 16);
+            assert_eq!(ev.planes(), 20);
+            let (p16, v16) = ev16.evaluate(&s);
+            assert_eq!(p16.len(), n_legal);
+            assert!((-1.0..=1.0).contains(&v16));
         }
     }
 
@@ -1167,6 +1368,7 @@ mod tests {
             cuda_graph: false,
             double_buffer: false,
             b_max: DEFAULT_B_MAX,
+            planes: PLANES,
         };
         let nhwc = |fp16: bool| DeviceConfig {
             fp16,

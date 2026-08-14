@@ -39,11 +39,15 @@
 
 namespace {
 
-constexpr int64_t PLANES = 7;
+// Input/output dims come from the Rust side at create time (encode::PLANES /
+// action::ACTION_COUNT) — hardcoding them here silently broke the pipe when the
+// encoding grew from 7x9x9/140 to 16x9x9/209 (create threw a shape mismatch,
+// the catch returned nullptr with no message, and every box quietly ran eager).
 constexpr int64_t H = 9;
 constexpr int64_t W = 9;
-constexpr int64_t ACTIONS = 140;
-constexpr int64_t TENSOR_LEN = PLANES * H * W;
+int64_t PLANES = 16;
+int64_t ACTIONS = 209;
+#define TENSOR_LEN (PLANES * H * W)
 
 struct Pipe {
     torch::jit::Module module;
@@ -188,8 +192,10 @@ void try_capture(Pipe* p) {
 
 extern "C" void* quoridor_pipe_create(const char* model_path, int dev, int b_max,
                                       int half, int channels_last, int double_buffer,
-                                      int try_graph) {
+                                      int try_graph, int planes, int actions) {
     try {
+        if (planes > 0) PLANES = planes;
+        if (actions > 0) ACTIONS = actions;
         torch::Device device(torch::kCUDA, dev);
         Pipe* p = new Pipe(device);
         p->module = torch::jit::load(model_path, device);
@@ -235,8 +241,10 @@ extern "C" void* quoridor_pipe_create(const char* model_path, int dev, int b_max
         }
         return p;
     } catch (const std::exception& e) {
+        fprintf(stderr, "quoridor_pipe_create failed: %s\n", e.what());
         return nullptr;
     } catch (...) {
+        fprintf(stderr, "quoridor_pipe_create failed: unknown exception\n");
         return nullptr;
     }
 }
@@ -344,7 +352,7 @@ extern "C" void quoridor_pipe_free(void* h) {
 
 #else  // !QUORIDOR_CUDA_SHIM — no CUDA headers: always-fail stubs.
 
-extern "C" void* quoridor_pipe_create(const char*, int, int, int, int, int, int) {
+extern "C" void* quoridor_pipe_create(const char*, int, int, int, int, int, int, int, int) {
     return nullptr;
 }
 extern "C" int quoridor_pipe_run(void*, const float*, const uint8_t*, int, float*, float*) {

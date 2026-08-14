@@ -182,7 +182,12 @@ fn run_anchor(args: &[String]) {
     // the frozen anchor.
     let device = quoridor::nn::select_device();
     let b_max = workers * batch_l;
-    let anchor_ev = match TchEvaluator::with_config_capacity(&anchor_path, device, false, b_max) {
+    // ANCHOR IS 16-PLANE, pinned EXPLICITLY: frozen anchors predate the v20
+    // encoding, and `QUORIDOR_PLANES` (the main-net default) must never
+    // re-shape a fixed reference point. The champion below keeps the env
+    // default so a 20p champion measures against the same 16p anchor.
+    let anchor_ev =
+        match TchEvaluator::with_config_capacity_planes(&anchor_path, device, false, b_max, 16) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("sentinel anchor: failed to load anchor {anchor_path}: {e}");

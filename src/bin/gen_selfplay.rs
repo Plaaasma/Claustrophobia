@@ -22,16 +22,17 @@
 //! ```
 
 use std::env;
+use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use quoridor::nn::TchEvaluator;
 use quoridor::parallel::{
     run_parallel_selfplay, trt_backend_from_env, AnyEvaluator, BatchingServer, ParallelSelfPlay,
 };
 use quoridor::{
-    game_seed, join_bridge, make_sink, spawn_bridge_if_enabled, write_samples, EventBuilder,
-    GameConfig, GameMeta, GameOutcome, GameResult, Sample,
+    game_seed, join_bridge, make_sink, spawn_bridge_if_enabled, write_samples_stamped,
+    EventBuilder, GameConfig, GameMeta, GameOutcome, GameResult, Sample,
 };
 
 const MODEL: &str = "python/artifacts/model.pt";
@@ -87,6 +88,13 @@ fn main() {
     let mut cfg = GameConfig::default();
     cfg.params.n_sims = n_sims;
     cfg.move_cap = move_cap;
+    // RUN-LEVEL recorded-tensor plane count (QUORIDOR_PLANES: 16|20), read once
+    // here: with QUORIDOR_PLANES=20 the farm emits native 20p shards. Default
+    // 16 = byte-identical legacy shards.
+    cfg.record_planes = quoridor::planes_from_env();
+    if cfg.record_planes != quoridor::PLANES {
+        eprintln!("recording {}-plane samples (QUORIDOR_PLANES)", cfg.record_planes);
+    }
     // Keep farm-generated data on the SAME recipe as the trainer's own self-play:
     // QUORIDOR_ALPHA overrides the root Dirichlet concentration (the default 0.3
     // is chess-scale; production uses ~0.15 for Quoridor's ~131-branch root) and
@@ -147,11 +155,144 @@ fn main() {
     if let Some(t) = env::var("QUORIDOR_RESIGN_THRESHOLD").ok().and_then(|s| s.parse::<f64>().ok()) {
         cfg.params.resign.threshold = t;
     }
+    // Resign playout (holdout) fraction: the share of games played to the
+    // natural end with resignation disabled — the endgame-coverage lever AND
+    // the resign-FP measurement population. Env-reachable now (data_audit
+    // finding 3: the knob had no env var, so the farm was pinned to the 0.10
+    // default and resigned games contained ZERO walls-exhausted positions).
+    if let Some(f) = env::var("QUORIDOR_RESIGN_PLAYOUT_FRACTION")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        cfg.params.resign.playout_fraction = f.clamp(0.0, 1.0);
+    }
 
     println!(
         "loaded {model}; playing {games_n} game(s), {n_sims} sims/move, cap {move_cap} \
          (seed {seed}, {workers} worker(s), batch_l {batch_l}, b_max {b_max})\n"
     );
+
+    // Label-convention stamp (data_audit S3): the RESOLVED config, captured
+    // once — every shard this process writes carries it in the manifest, so a
+    // buffer mixing generators is diagnosable from the files alone. Both write
+    // paths (persistent + one-shot) stamp.
+    let convention = cfg.label_convention();
+
+    // ---- PERSISTENT MODE (QUORIDOR_PERSIST=1): stay resident, amortize the
+    // model/TRT init that dominated per-shard wall time in the bash-loop farm.
+    // Loop: reload the evaluator ONLY when the champion (or TRT plan) file
+    // changes -> play one QUORIDOR_GAMES shard -> write to QUORIDOR_SPOOL under
+    // a tmp name and RENAME into place (the shipper treats a non-tmp dir as
+    // complete). Seeds derive from the base seed + shard index so shards differ.
+    if env::var("QUORIDOR_PERSIST").ok().as_deref() == Some("1") {
+        let spool = env::var("QUORIDOR_SPOOL").unwrap_or_else(|_| "spool".to_string());
+        let prefix = env::var("QUORIDOR_SHARD_PREFIX").unwrap_or_else(|_| "gen".to_string());
+        fs::create_dir_all(&spool).expect("create spool dir");
+        // Watch the champion weights AND (when on TRT) the self-play plan; a
+        // change in either rebuilds the batching server on the next shard.
+        let plan_path = env::var("QUORIDOR_TRT_SELFPLAY_ENGINE")
+            .or_else(|_| env::var("QUORIDOR_TRT_ENGINE"))
+            .ok();
+        fn file_stamp(p: &str) -> Option<(SystemTime, u64)> {
+            let m = fs::metadata(p).ok()?;
+            Some((m.modified().ok()?, m.len()))
+        }
+        let mut model_stamp = file_stamp(&model);
+        let mut plan_stamp = plan_path.as_deref().and_then(file_stamp);
+        let mut server = BatchingServer::new(evaluator, Duration::from_micros(coalesce_us));
+        let pp = ParallelSelfPlay {
+            k_workers: workers,
+            batch_l,
+            n_vl: 1,
+            fpu_reduction: env::var("QUORIDOR_FPU")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|v: &f32| *v >= 0.0)
+                .unwrap_or(f32::NAN),
+        };
+        let mut shard_idx: u64 = 0;
+        loop {
+            shard_idx += 1;
+            // -- hot reload on champion/plan change --
+            let ms = file_stamp(&model);
+            let ps = plan_path.as_deref().and_then(file_stamp);
+            if (ms != model_stamp && ms.is_some()) || (ps != plan_stamp && ps.is_some()) {
+                eprintln!("[persist] champion/plan changed — reloading evaluator");
+                drop(server);
+                let ev: AnyEvaluator = match trt_backend_from_env(b_max) {
+                    Some(ev) => ev,
+                    None => match TchEvaluator::with_config_capacity(
+                        &model,
+                        quoridor::nn::select_device(),
+                        half,
+                        b_max,
+                    ) {
+                        Ok(e) => AnyEvaluator::from(e),
+                        Err(e) => {
+                            // Torn read mid-scp: keep the OLD stamps and retry
+                            // next shard; never exit (datagen must not stall).
+                            eprintln!("[persist] reload failed ({e}); retrying next shard");
+                            std::thread::sleep(Duration::from_secs(5));
+                            shard_idx -= 1;
+                            // Rebuild from the previous weights so the server exists.
+                            let ev2 = match trt_backend_from_env(b_max) {
+                                Some(ev) => ev,
+                                None => AnyEvaluator::from(
+                                    TchEvaluator::with_config_capacity(
+                                        &model,
+                                        quoridor::nn::select_device(),
+                                        half,
+                                        b_max,
+                                    )
+                                    .expect("previous champion no longer loadable"),
+                                ),
+                            };
+                            server = BatchingServer::new(ev2, Duration::from_micros(coalesce_us));
+                            continue;
+                        }
+                    },
+                };
+                server = BatchingServer::new(ev, Duration::from_micros(coalesce_us));
+                model_stamp = ms;
+                plan_stamp = ps;
+            }
+            // -- one shard --
+            let shard_seed = seed.wrapping_add(shard_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let t0 = Instant::now();
+            let outcomes: Vec<GameOutcome> =
+                run_parallel_selfplay(&server, games_n, shard_seed, &cfg, pp);
+            let secs = t0.elapsed().as_secs_f64();
+            let mut samples: Vec<Sample> = Vec::new();
+            let mut metas: Vec<GameMeta> = Vec::new();
+            for g in &outcomes {
+                metas.push(GameMeta {
+                    start_index: samples.len(),
+                    n_moves: g.samples.len(),
+                    result: g.result,
+                });
+                samples.extend_from_slice(&g.samples);
+            }
+            let name = format!("{prefix}_{shard_idx}_{shard_seed:x}");
+            let tmp = format!("{spool}/{name}.tmp");
+            let fin = format!("{spool}/{name}");
+            let _ = fs::remove_dir_all(&tmp);
+            match write_samples_stamped(Path::new(&tmp), "selfplay", &samples, &metas, Some(&convention)) {
+                Ok(n) => {
+                    if let Err(e) = fs::rename(&tmp, &fin) {
+                        eprintln!("[persist] rename {tmp} -> {fin} failed: {e}");
+                    } else {
+                        println!(
+                            "[persist] shard {shard_idx}: {} games, {n} samples, {secs:.1}s \
+                             ({:.2} g/s) -> {fin}",
+                            outcomes.len(),
+                            outcomes.len() as f64 / secs.max(1e-9)
+                        );
+                    }
+                }
+                Err(e) => eprintln!("[persist] write_samples failed: {e}"),
+            }
+        }
+    }
 
     // ---- wandb event stream (env-driven; NullSink when disabled). ----
     let (sink, events_path) = make_sink();
@@ -279,7 +420,7 @@ fn main() {
     }
 
     let dir = Path::new(&out);
-    match write_samples(dir, "selfplay", &samples, &metas) {
+    match write_samples_stamped(dir, "selfplay", &samples, &metas, Some(&convention)) {
         Ok(n) => println!("\nwrote {n} samples ({} games) to {}", metas.len(), dir.display()),
         Err(e) => {
             eprintln!("write_samples failed: {e}");

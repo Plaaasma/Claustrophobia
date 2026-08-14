@@ -161,9 +161,11 @@ pub struct OrchestratorConfig {
     /// seeds the next search — ~1.5-2x effective sims). `false` = fresh tree
     /// every ply (the pre-reuse byte-identical path).
     pub selfplay_tree_reuse: bool,
-    /// Wall-less-race shortcut in SELF-PLAY: when both players have 0 walls,
-    /// play the optimal racing move ([`crate::race_move`]) with a one-hot policy
-    /// sample instead of searching. (The eval twin lives on `eval.race_shortcut`.)
+    /// Wall-less-race shortcut in SELF-PLAY: once the mover's OPPONENT has 0
+    /// walls, play the EXACT race move ([`crate::race_policy_move`] →
+    /// [`crate::race_solve`] — **not** the greedy [`crate::race_move`], which has
+    /// no production caller) with a one-hot policy sample instead of searching.
+    /// (The eval twin lives on `eval.race_shortcut`.)
     pub selfplay_race_shortcut: bool,
     /// Per-ply discount on decisive value targets (the "win faster" signal,
     /// [`crate::assign_values_discounted`]). `1.0` = classic undiscounted ±1.
@@ -443,6 +445,9 @@ impl OrchestratorConfig {
             device: self.device(),
             aux_loss_weight: self.aux_loss_weight,
             ema_decay: self.ema_decay,
+            // RUN-LEVEL plane count (16 classic | 20 v20), from QUORIDOR_PLANES
+            // once at construction — threaded, never re-read in the loop.
+            planes: crate::planes_from_env(),
         }
     }
 
@@ -486,6 +491,9 @@ impl OrchestratorConfig {
                 }
             },
             opening_book_prob: self.selfplay_opening_book_prob as f32,
+            // Recorded-sample plane count follows the run (QUORIDOR_PLANES),
+            // read once here — the recording hot loop never touches the env.
+            record_planes: crate::planes_from_env(),
         }
     }
 
@@ -1321,16 +1329,64 @@ fn maybe_refresh_sm121_weights(champion: &str) -> bool {
     }
 }
 
+/// Adapt one shard's samples to the RUN'S plane count before they enter the
+/// replay window. The three shard-loading paths (farm ingest, retention-ring
+/// preload, corpus anchor) all funnel through here so 16p legacy/farm data
+/// keeps flowing into a 20p run:
+///
+/// * shard planes == run planes  → pass through untouched (byte-identical),
+/// * 16p shard into a 20p run    → re-encode per sample
+///   ([`crate::sample::samples_to_planes20`]: validated reconstruction +
+///   `encode20`; drops-and-counts any sample failing bit-exact validation),
+/// * 20p shard into a 16p run    → `Err` — REFUSED loudly (truncating the v20
+///   planes would silently train on a different feature set).
+///
+/// Returns the adapted samples plus the dropped-count for logging.
+fn adapt_shard_planes(
+    samples: Vec<crate::Sample>,
+    run_planes: usize,
+    shard_label: &str,
+) -> Result<(Vec<crate::Sample>, usize), String> {
+    let Some(first) = samples.first() else {
+        return Ok((samples, 0)); // empty shard: nothing to adapt
+    };
+    let shard_planes = first.planes();
+    if shard_planes == run_planes {
+        return Ok((samples, 0));
+    }
+    if shard_planes == 16 && run_planes == 20 {
+        let n_in = samples.len();
+        let (conv, dropped) = crate::sample::samples_to_planes20(samples);
+        println!(
+            "ingest: re-encoded 16p shard {shard_label} to 20p ({} samples{})",
+            conv.len(),
+            if dropped > 0 { format!(", {dropped} of {n_in} dropped (validation)") } else { String::new() }
+        );
+        return Ok((conv, dropped));
+    }
+    Err(format!(
+        "shard {shard_label} is {shard_planes}-plane but the run is {run_planes}-plane — \
+         refusing to ingest (a 20p→16p truncation would silently change the feature set)"
+    ))
+}
+
 /// Ingest externally-generated self-play shards from `<ingest_dir>/ready/` into
 /// `buffer` (distributed-farm data path — see the call site). A shard is a
 /// subdirectory of `selfplay_*.bin` blobs (as written by `gen_selfplay` /
 /// [`crate::write_samples`] with prefix `"selfplay"`) that a remote generator marks
 /// COMPLETE by touching a `DONE` file LAST — after every blob has fully landed — so
 /// the trainer never reads a half-transferred shard. Ready shards are read in sorted
-/// order (determinism), pushed to `buffer`, then removed. A read error leaves the
-/// shard in place (retried next iter) rather than losing data. Returns
-/// `(shards_ingested, samples_ingested)`; a missing/empty `ready/` dir is `(0, 0)`.
-fn ingest_ready_shards(ingest_dir: &str, buffer: &mut ReplayBuffer) -> (usize, usize) {
+/// order (determinism), adapted to the run's plane count ([`adapt_shard_planes`]:
+/// 16p shards are re-encoded on ingest when the run is 20p; a 20p shard in a 16p
+/// run is refused loudly and left in place), pushed to `buffer`, then removed. A
+/// read error leaves the shard in place (retried next iter) rather than losing
+/// data. Returns `(shards_ingested, samples_ingested)`; a missing/empty `ready/`
+/// dir is `(0, 0)`.
+fn ingest_ready_shards(
+    ingest_dir: &str,
+    buffer: &mut ReplayBuffer,
+    run_planes: usize,
+) -> (usize, usize) {
     let ready = Path::new(ingest_dir).join("ready");
     let entries = match std::fs::read_dir(&ready) {
         Ok(e) => e,
@@ -1340,12 +1396,27 @@ fn ingest_ready_shards(ingest_dir: &str, buffer: &mut ReplayBuffer) -> (usize, u
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir() && p.join("DONE").is_file())
         .collect();
-    dirs.sort();
+    // ARRIVAL (mtime) order, name as tiebreak — NOT lexicographic (data_audit
+    // finding 4: every `deepwin_*` sorts before every `spark2_*`, so a backlog
+    // ingest under a FIFO buffer evicted 100% of the deep-search corpus).
+    dirs.sort_by(|a, b| shard_mtime(a).cmp(&shard_mtime(b)).then_with(|| a.cmp(b)));
     let mut shards = 0usize;
     let mut samples = 0usize;
     for d in dirs {
         match crate::read_samples(&d, "selfplay") {
             Ok(s) => {
+                let label = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let s = match adapt_shard_planes(s, run_planes, &label) {
+                    Ok((s, _dropped)) => s,
+                    Err(e) => {
+                        // REFUSED (plane mismatch the trainer cannot convert):
+                        // leave the shard in ready/ so no data is lost; it will
+                        // be re-reported (loudly) every iteration until the
+                        // operator resolves the run/farm planes split.
+                        eprintln!("ingest: REFUSED shard {} — {e}", d.display());
+                        continue;
+                    }
+                };
                 samples += s.len();
                 shards += 1;
                 buffer.extend(s);
@@ -1371,14 +1442,63 @@ fn ingest_ready_shards(ingest_dir: &str, buffer: &mut ReplayBuffer) -> (usize, u
         let done = Path::new(ingest_dir).join("done");
         if let Ok(rd) = std::fs::read_dir(&done) {
             let mut kept: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            kept.sort();
-            let excess = kept.len().saturating_sub(400);
-            for p in kept.into_iter().take(excess) {
-                let _ = std::fs::remove_dir_all(&p);
+            kept.sort_by(|a, b| shard_mtime(a).cmp(&shard_mtime(b)).then_with(|| a.cmp(b)));
+            let is_deep: Vec<bool> = kept
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().starts_with("deepwin"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            for i in plan_ring_evictions(&is_deep, 400) {
+                let _ = std::fs::remove_dir_all(&kept[i]);
             }
         }
     }
     (shards, samples)
+}
+
+/// Completion time of a shard dir: the `DONE` marker's mtime (touched LAST by
+/// every shipper), falling back to the dir's own mtime. Shard names interleave
+/// generators lexicographically (`deepwin_*` < `spark2_*`), so name order is
+/// NOT arrival order — this is the ingest/retention sort key.
+fn shard_mtime(p: &Path) -> std::time::SystemTime {
+    std::fs::metadata(p.join("DONE"))
+        .and_then(|m| m.modified())
+        .or_else(|_| std::fs::metadata(p).and_then(|m| m.modified()))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+}
+
+/// Which retention-ring entries to delete, given the ring OLDEST-FIRST and a
+/// per-entry deep-generator flag. Deletes oldest-first down to `cap`, but
+/// NEVER takes the deep-generator share below 25% of the remaining ring
+/// (data_audit finding 4: the ring deleted 94/94 deepwin dirs, 34 newer than
+/// the oldest kept spark2 shard). When the floor binds, the next-oldest
+/// non-deep entries are deleted instead; the ring may then exceed `cap`
+/// slightly — the floor wins over the cap.
+fn plan_ring_evictions(is_deep_oldest_first: &[bool], cap: usize) -> Vec<usize> {
+    let mut total = is_deep_oldest_first.len();
+    let mut deep = is_deep_oldest_first.iter().filter(|&&d| d).count();
+    let mut excess = total.saturating_sub(cap);
+    let mut out = Vec::new();
+    for (i, &d) in is_deep_oldest_first.iter().enumerate() {
+        if excess == 0 {
+            break;
+        }
+        // Floor: after deleting a deep shard, deep' >= 25% of total' must
+        // still hold (deep-1 >= (total-1)/4  <=>  4*(deep-1) >= total-1).
+        if d && total > 1 && 4 * (deep - 1) < total - 1 {
+            continue; // skip this deepwin dir; trim newer non-deep instead
+        }
+        out.push(i);
+        if d {
+            deep -= 1;
+        }
+        total -= 1;
+        excess -= 1;
+    }
+    out
 }
 
 /// Pre-fill `buffer` from the retention ring (`<ingest>/done/`, newest shards
@@ -1386,7 +1506,12 @@ fn ingest_ready_shards(ingest_dir: &str, buffer: &mut ReplayBuffer) -> (usize, u
 /// loaded. Gives a RESTARTED trainer the same protection a long-running
 /// KataGo/Lc0 window has: early training draws from many recent nets' games
 /// instead of only the fresh challenger's own output.
-fn preload_recent_window(ingest_dir: &str, buffer: &mut ReplayBuffer, max_samples: usize) -> usize {
+fn preload_recent_window(
+    ingest_dir: &str,
+    buffer: &mut ReplayBuffer,
+    max_samples: usize,
+    run_planes: usize,
+) -> usize {
     let done = Path::new(ingest_dir).join("done");
     let Ok(rd) = std::fs::read_dir(&done) else {
         return 0;
@@ -1395,7 +1520,9 @@ fn preload_recent_window(ingest_dir: &str, buffer: &mut ReplayBuffer, max_sample
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
         .collect();
-    dirs.sort(); // shard names embed timestamps -> chronological
+    // Arrival (mtime) order — generator prefixes interleave lexicographically,
+    // so a name sort is NOT chronological across generators (data_audit #4).
+    dirs.sort_by(|a, b| shard_mtime(a).cmp(&shard_mtime(b)).then_with(|| a.cmp(b)));
     // Walk from the newest backwards until the budget is met, then load the
     // selected suffix in chronological order (FIFO buffer: oldest first).
     let mut chosen: Vec<&std::path::PathBuf> = Vec::new();
@@ -1404,9 +1531,10 @@ fn preload_recent_window(ingest_dir: &str, buffer: &mut ReplayBuffer, max_sample
         if budget >= max_samples {
             break;
         }
-        // states.bin size / (TENSOR_LEN*4) ~= sample count without a full read.
-        let n = std::fs::metadata(d.join("selfplay_states.bin"))
-            .map(|m| m.len() as usize / (crate::TENSOR_LEN * 4))
+        // players.bin is 1 byte/sample: an exact, PLANES-INDEPENDENT count
+        // without a full read (states.bin stride differs between 16p and 20p).
+        let n = std::fs::metadata(d.join("selfplay_players.bin"))
+            .map(|m| m.len() as usize)
             .unwrap_or(0);
         budget += n;
         chosen.push(d);
@@ -1415,8 +1543,14 @@ fn preload_recent_window(ingest_dir: &str, buffer: &mut ReplayBuffer, max_sample
     let mut loaded = 0usize;
     for d in chosen {
         if let Ok(s) = crate::read_samples(d, "selfplay") {
-            loaded += s.len();
-            buffer.extend(s);
+            let label = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match adapt_shard_planes(s, run_planes, &label) {
+                Ok((s, _)) => {
+                    loaded += s.len();
+                    buffer.extend(s);
+                }
+                Err(e) => eprintln!("window preload: skip shard {} — {e}", d.display()),
+            }
         }
     }
     loaded
@@ -1428,7 +1562,10 @@ fn preload_recent_window(ingest_dir: &str, buffer: &mut ReplayBuffer, max_sample
 /// external) rather than the first alphabetical shards. Returns the buffered count.
 /// Best-effort: an unreadable/missing dir returns 0; unreadable shards are skipped.
 /// Backs the CORPUS ANCHOR (anti-forgetting) load in [`run_training_loop`].
-fn load_corpus_into(dir: &str, buf: &mut ReplayBuffer, seed: u64) -> usize {
+/// Shards are adapted to the run's plane count like every other data source
+/// (16p corpus into a 20p run re-encodes; a 20p corpus into a 16p run is
+/// skipped loudly).
+fn load_corpus_into(dir: &str, buf: &mut ReplayBuffer, seed: u64, run_planes: usize) -> usize {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(_) => return 0,
@@ -1448,7 +1585,11 @@ fn load_corpus_into(dir: &str, buf: &mut ReplayBuffer, seed: u64) -> usize {
             break;
         }
         if let Ok(s) = crate::read_samples(&d, "selfplay") {
-            buf.extend(s); // FIFO-caps at buf.capacity()
+            let label = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match adapt_shard_planes(s, run_planes, &label) {
+                Ok((s, _)) => buf.extend(s), // FIFO-caps at buf.capacity()
+                Err(e) => eprintln!("anchor: skip shard {} — {e}", d.display()),
+            }
         }
     }
     buf.len()
@@ -1519,6 +1660,17 @@ pub fn run_training_loop(cfg: &OrchestratorConfig) -> Result<LoopSummary, TchErr
     // ---- INIT (once) ------------------------------------------------------- //
     cfg.validate().map_err(TchError::Torch)?;
     let device = cfg.device();
+    // RUN-LEVEL plane count (QUORIDOR_PLANES: 16 classic | 20 v20), read ONCE
+    // and threaded to every data path — trainer reshape (TrainConfig.planes),
+    // self-play recording (GameConfig.record_planes), and shard ingest
+    // adaptation. Evaluators keep their own per-instance handling.
+    let run_planes = crate::planes_from_env();
+    if run_planes != crate::PLANES {
+        println!(
+            "run planes = {run_planes} (v20 wall-saliency): recording {run_planes}p samples; \
+             16p ingest shards will be re-encoded on ingest"
+        );
+    }
 
     // Fail fast if the champion net can't load (the per-iter self-play server and
     // the eval servers all reload it from champion_path on demand — since the
@@ -1557,7 +1709,7 @@ pub fn run_training_loop(cfg: &OrchestratorConfig) -> Result<LoopSummary, TchErr
     // draws from many recent nets' games, diluting the fresh challenger's own
     // output instead of training on it exclusively.
     if let Ok(dir) = std::env::var("QUORIDOR_INGEST_DIR") {
-        let n = preload_recent_window(&dir, &mut buffer, cfg.buffer_capacity / 2);
+        let n = preload_recent_window(&dir, &mut buffer, cfg.buffer_capacity / 2, run_planes);
         if n > 0 {
             println!("window preload: {n} samples from {dir}/done");
         }
@@ -1587,7 +1739,7 @@ pub fn run_training_loop(cfg: &OrchestratorConfig) -> Result<LoopSummary, TchErr
                     .unwrap_or(200_000)
                     .max(1);
                 let mut ab = ReplayBuffer::new(cap);
-                let n = load_corpus_into(&dir, &mut ab, cfg.seed);
+                let n = load_corpus_into(&dir, &mut ab, cfg.seed, run_planes);
                 if n == 0 {
                     eprintln!("anchor: corpus dir '{dir}' yielded 0 samples — ANCHOR DISABLED");
                     None
@@ -1925,7 +2077,7 @@ pub fn run_training_loop(cfg: &OrchestratorConfig) -> Result<LoopSummary, TchErr
         //     samples/hour toward one model.
         let ingested = match std::env::var("QUORIDOR_INGEST_DIR") {
             Ok(dir) if !dir.is_empty() => {
-                let (shards, ext_samples) = ingest_ready_shards(&dir, &mut buffer);
+                let (shards, ext_samples) = ingest_ready_shards(&dir, &mut buffer, run_planes);
                 if shards > 0 {
                     println!("iter {i}: ingested {shards} external shard(s) ({ext_samples} samples)");
                 }
@@ -2202,9 +2354,10 @@ pub fn run_training_loop(cfg: &OrchestratorConfig) -> Result<LoopSummary, TchErr
             // co-drift with the family. Runs ONLY on would-be promotions, so
             // rejected evals pay nothing.
             //   QUORIDOR_GATE_EXTRA = "path[=trt_plan][;path[=trt_plan]]..."
-            // Each anchor plays eval.n_games/2 games (color-swapped pairs, the
-            // same opening starts). Per-anchor backend is trt when a plan is
-            // given (both nets or neither, as always), else tch.
+            // Each anchor plays eval.n_games GAMES = eval.n_games/2
+            // color-swapped PAIRS, all from the same fixed opening sample
+            // (see the seed/starts note below). Per-anchor backend is trt
+            // when a plan is given (both nets or neither), else tch.
             if decision.promote {
                 if let Ok(extra) = std::env::var("QUORIDOR_GATE_EXTRA") {
                     let mut a_games = 0u32;
@@ -2239,11 +2392,15 @@ pub fn run_training_loop(cfg: &OrchestratorConfig) -> Result<LoopSummary, TchErr
                                 ),
                             ),
                             None => {
-                                let a_ev = TchEvaluator::with_config_capacity(
+                                // Anchors are frozen 16-plane nets (pre-v20):
+                                // pin planes explicitly so QUORIDOR_PLANES (the
+                                // main-net default) can never re-shape them.
+                                let a_ev = TchEvaluator::with_config_capacity_planes(
                                     &a_path,
                                     device,
                                     false,
                                     eval_b_max,
+                                    16,
                                 )?;
                                 let c_ev = TchEvaluator::with_config_capacity(
                                     &cfg.challenger_path,
@@ -2263,52 +2420,134 @@ pub fn run_training_loop(cfg: &OrchestratorConfig) -> Result<LoopSummary, TchErr
                                 )
                             }
                         };
-                        // Full eval budget per rung: 50-game anchor samples (SE ~0.07, start-pos
-                        // games correlated) produced coin-flip floor verdicts — readings
-                        // bounced 0.30-0.54 between adjacent evals. Runs only on
-                        // would-be promotions, so the extra games are cheap.
+                        // Full eval budget per rung: n_games/2 color-swapped pairs.
+                        // Runs only on would-be promotions, so the games are cheap.
                         let n_anchor = cfg.eval.n_games.max(2);
+                        // ROOT CAUSE FIX (audit_aug11). Two defects, one line each.
+                        //
+                        // (1) STARTS. `no_starts` sent every pair to
+                        // `GameState::start()`. The only divergence left is
+                        // `eval.tau_init` sampling over the first `cutoff_moves`
+                        // plies — and tau_init = 0.5 SHARPENS (weights are
+                        // N_i^(1/tau) = N_i^2), so a trained net replays one line.
+                        // Measured on the live challenger vs prod6b_plus184, same
+                        // seed, same binary, only the start set changed:
+                        //   empty starts : wr 0.100  11 distinct games / 20  N_eff 6.5
+                        //   4 random plies: wr 0.700  20 distinct games / 20  N_eff 20
+                        // and on 202 production rungs the successive-difference
+                        // variance runs 1.1x-10x the binomial the 0.45/0.50 floors
+                        // were sized against (N_eff 92 down to 9.9). Result: 40 of
+                        // 40 pool runs vetoed, 0 promotions in 500 iters. Play the
+                        // SAME curated book the main gate plays — that also makes
+                        // the rung an apples-to-apples cross-check of the gate
+                        // instead of a different experiment. `QUORIDOR_POOL_STARTPOS=1`
+                        // restores the old start-position behavior for A/B only.
+                        //
+                        // (2) SEEDS. `eval_rng.next_u64()` drew from the MASTER eval
+                        // stream inside a loop whose trip count depends on
+                        // QUORIDOR_GATE_EXTRA and on whether the gate promoted —
+                        // breaking the "master stream advances exactly once per
+                        // pair" invariant asserted above, and re-rolling every
+                        // rung's openings each eval so consecutive readings are
+                        // unpaired. Derive them from a FIXED per-rung stream: the
+                        // pool then replays one fixed opening sample forever, and
+                        // a rung series becomes a paired time series in which a
+                        // real regression is visible at a fraction of the games.
+                        let pool_startpos = std::env::var("QUORIDOR_POOL_STARTPOS")
+                            .map(|v| v == "1")
+                            .unwrap_or(false);
+                        let pool_starts: &[crate::GameState] =
+                            if pool_startpos { &[] } else { &eval_starts };
+                        // ONE stream, seeded once per rung from a high-entropy
+                        // constant (Rng is bare xorshift64 with no output mixer,
+                        // so seeds must not differ only in low bits; a single
+                        // stream per rung sidesteps that entirely).
+                        let mut pool_rng = crate::Rng::new(cfg.seed ^ 0xA5A5_5A5A_C3C3_3C3C);
                         let a_seeds: Vec<u64> =
-                            (0..n_anchor / 2).map(|_| eval_rng.next_u64()).collect();
-                        // Anchors judge GLOBAL strength from the START POSITION —
-                        // deliberately NOT the eval opening book: anchor nets may
-                        // have home-turf affinity there (the corpus-pretrained
-                        // anchor was trained on human openings, and book-based
-                        // anchor matches read 0.39-0.46 for a challenger that
-                        // beats it soundly from the start position).
-                        let no_starts: Vec<crate::GameState> = Vec::new();
+                            (0..n_anchor / 2).map(|_| pool_rng.next_u64()).collect();
                         let r = crate::run_parallel_eval_match_openings(
                             &a_server,
                             &c_server,
                             &cfg.eval,
                             &a_seeds,
-                            &no_starts,
+                            pool_starts,
                             cfg.selfplay_workers,
                             eval_batch_l,
                         );
                         a_games += r.result.n_games;
                         a_score += r.result.challenger_score();
+                        // The old rung line printed a win-rate and nothing else,
+                        // which is exactly why a 10x variance inflation went
+                        // unnoticed for 40 evals. Print the pentanomial and the
+                        // OBSERVED standard error next to the point estimate.
+                        let a_se = r.win_rate_se().unwrap_or(f64::NAN);
+                        let n_open = if pool_starts.is_empty() { 1 } else { pool_starts.len() };
                         println!(
-                            "iter {i}: pool anchor {a_path}: challenger wr {:.3} over {} games",
+                            "iter {i}: pool anchor {a_path}: challenger wr {:.3} +/- {:.3} \
+                             over {} games ({} pairs, penta {:?}, book {} starts)",
                             r.result.challenger_win_rate(),
-                            r.result.n_games
+                            a_se,
+                            r.result.n_games,
+                            r.pairs(),
+                            r.penta,
+                            n_open
                         );
+                        if sink.enabled() {
+                            sink.emit(
+                                EventBuilder::new("pool_rung")
+                                    .usize_("iter", i)
+                                    .s("anchor", &a_path)
+                                    .f("win_rate", r.result.challenger_win_rate())
+                                    .f("win_rate_se", a_se)
+                                    .uint("n_games", r.result.n_games as u64)
+                                    .uint("pairs", r.pairs() as u64),
+                            );
+                        }
                         // PER-ANCHOR FLOOR: an aggregate-only bar let the family
                         // farm its own recent rungs (0.78 vs gen21) while the
                         // corpus rung slid 0.58 -> 0.36 unnoticed — a measured
                         // -325 Elo collapse vs fixed references passed 10
                         // aggregate checks. No single anchor may drop below 0.45.
-                        if r.result.n_games > 0 && r.result.challenger_win_rate() < 0.45 {
+                        //
+                        // The floor now fires on EVIDENCE, not on a point
+                        // estimate: veto only when the 95% one-sided upper bound
+                        // is still under the floor. `n_games == 0` no longer reads
+                        // as a healthy 0.5 — an empty rung is a HARD veto, because
+                        // "the match never ran" must never look like "it passed".
+                        const POOL_FLOOR: f64 = 0.45;
+                        const POOL_Z: f64 = 1.645;
+                        let rung_veto = match r.win_rate_se() {
+                            None => Some("no games played".to_string()),
+                            Some(se) => {
+                                let ucb = r.result.challenger_win_rate() + POOL_Z * se;
+                                if ucb < POOL_FLOOR {
+                                    Some(format!(
+                                        "wr {:.3} (ucb {:.3}) < {:.2} floor",
+                                        r.result.challenger_win_rate(),
+                                        ucb,
+                                        POOL_FLOOR
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(why) = rung_veto {
                             println!(
-                                "iter {i}: POOL VETO — anchor {a_path} wr {:.3} < 0.45 floor,                                  promotion cancelled",
-                                r.result.challenger_win_rate()
+                                "iter {i}: POOL VETO — anchor {a_path} {why}, promotion cancelled"
                             );
                             decision.promote = false;
-                            decision.reason = format!(
-                                "pool veto: anchor {} wr {:.3} < 0.45 floor",
-                                a_path,
-                                r.result.challenger_win_rate()
-                            );
+                            decision.reason = format!("pool veto: anchor {a_path} {why}");
+                            if sink.enabled() {
+                                sink.emit(
+                                    EventBuilder::new("pool_veto")
+                                        .usize_("iter", i)
+                                        .s("anchor", &a_path)
+                                        .s("scope", "rung")
+                                        .f("win_rate", r.result.challenger_win_rate())
+                                        .uint("anchor_games", r.result.n_games as u64),
+                                );
+                            }
                         }
                     }
                     if a_games > 0 {
@@ -2329,6 +2568,162 @@ pub fn run_training_loop(cfg: &OrchestratorConfig) -> Result<LoopSummary, TchErr
                                         .uint("anchor_games", a_games as u64),
                                 );
                             }
+                        }
+                    }
+                }
+            }
+            // HUMAN-BOOK GATE STRATUM (env-gated, DEFAULT OFF — arming rides a
+            // cert slot). The main gate + anchor pool sample the combined book
+            // UNIFORMLY over deduped starts; the external cert weights lines
+            // by HUMAN play frequency — and the two disagree in production:
+            // promo-1/2/4 certified 93.4% / 50.0% / 50.3% count-weighted on
+            // the top-20 human lines while all three cleared the same internal
+            // gate (runs/farm/twosims_attack_aug10.md — the mainline flips
+            // between promotions and the gate is blind to it). This rung adds
+            // the missing promotion evidence: challenger vs the CURRENT
+            // champion from the top-N human-book starts, each line exactly ONE
+            // color-swapped pair (exhaustive — the cert protocol, zero
+            // sampling noise), scored count-weighted exactly like
+            // `ka/ladder.py --book-mode exhaustive`. A would-be promotion must
+            // hold >= the floor; an empty rung is a HARD veto (the pool
+            // lesson: "never ran" must not read as "passed"). Runs AFTER the
+            // anchor pool so a pool-vetoed eval never pays for it.
+            //   QUORIDOR_GATE_HUMAN_BOOK   book path (arming switch;
+            //                              runs/openings/human_openings.jsonl)
+            //   QUORIDOR_GATE_HUMAN_FLOOR  weighted-score floor (default 0.45)
+            //   QUORIDOR_GATE_HUMAN_TOP    lines by count (default 20 = 85.3%
+            //                              of human mass)
+            if decision.promote {
+                if let Some(spec) = crate::HumanGateSpec::from_env() {
+                    let starts: Vec<(crate::GameState, f64)> =
+                        match crate::load_opening_book_lines(&spec.book_path) {
+                            Ok(lines) => crate::human_gate_starts(&lines, spec.top_n),
+                            Err(e) => {
+                                eprintln!(
+                                    "iter {i}: human-book rung: book load FAILED \
+                                     ({}): {e}",
+                                    spec.book_path
+                                );
+                                Vec::new()
+                            }
+                        };
+                    // Same backend construction as the main gate: both nets on
+                    // TRT or both on tch, never mixed (asymmetric numerics
+                    // would bias the rung).
+                    let pair = crate::parallel::trt_eval_pair_from_env(
+                        &cfg.champion_path,
+                        &cfg.challenger_path,
+                        eval_b_max,
+                    );
+                    let (h_champ, h_chall) = match pair {
+                        Some((champ_ev, chall_ev)) => (
+                            BatchingServer::new(
+                                champ_ev,
+                                Duration::from_micros(cfg.selfplay_coalesce_us),
+                            ),
+                            BatchingServer::new(
+                                chall_ev,
+                                Duration::from_micros(cfg.selfplay_coalesce_us),
+                            ),
+                        ),
+                        None => {
+                            let champ_ev = TchEvaluator::with_config_capacity(
+                                &cfg.champion_path,
+                                device,
+                                false,
+                                eval_b_max,
+                            )?;
+                            let chall_ev = TchEvaluator::with_config_capacity(
+                                &cfg.challenger_path,
+                                device,
+                                false,
+                                eval_b_max,
+                            )?;
+                            (
+                                BatchingServer::new(
+                                    champ_ev,
+                                    Duration::from_micros(cfg.selfplay_coalesce_us),
+                                ),
+                                BatchingServer::new(
+                                    chall_ev,
+                                    Duration::from_micros(cfg.selfplay_coalesce_us),
+                                ),
+                            )
+                        }
+                    };
+                    // FIXED per-rung seed stream (its own constant, distinct
+                    // from the pool rung's): the rung replays one fixed seed
+                    // sample forever, so successive readings are paired.
+                    let mut h_rng = crate::Rng::new(cfg.seed ^ 0x9E3D_B00C_5EED_A11F);
+                    let mut per_line: Vec<(f64, f64)> = Vec::with_capacity(starts.len());
+                    let mut h_result = crate::MatchResult {
+                        n_games: 0,
+                        challenger_wins: 0,
+                        champion_wins: 0,
+                        draws: 0,
+                    };
+                    for (start, count) in &starts {
+                        let pair_seed = [h_rng.next_u64()];
+                        let r = crate::run_parallel_eval_match_openings(
+                            &h_champ,
+                            &h_chall,
+                            &cfg.eval,
+                            &pair_seed,
+                            std::slice::from_ref(start),
+                            cfg.selfplay_workers,
+                            eval_batch_l,
+                        );
+                        h_result.n_games += r.result.n_games;
+                        h_result.challenger_wins += r.result.challenger_wins;
+                        h_result.champion_wins += r.result.champion_wins;
+                        h_result.draws += r.result.draws;
+                        per_line.push((*count, r.result.challenger_score()));
+                    }
+                    drop(h_chall);
+                    drop(h_champ);
+                    let weighted = crate::count_weighted_score(&per_line);
+                    let raw = h_result.challenger_win_rate();
+                    println!(
+                        "iter {i}: human-book rung: challenger wr {:.3} raw / {} weighted \
+                         over {} games ({} lines of top-{}, floor {:.2}, book {})",
+                        raw,
+                        weighted.map_or("n/a".to_string(), |w| format!("{w:.3}")),
+                        h_result.n_games,
+                        per_line.len(),
+                        spec.top_n,
+                        spec.floor,
+                        spec.book_path
+                    );
+                    if sink.enabled() && h_result.has_data() {
+                        sink.emit(
+                            EventBuilder::new("pool_rung")
+                                .usize_("iter", i)
+                                .s("anchor", "human_book")
+                                .opt_f("win_rate", weighted)
+                                .f("raw_win_rate", raw)
+                                .f("floor", spec.floor)
+                                .uint("n_games", h_result.n_games as u64)
+                                .uint("pairs", per_line.len() as u64)
+                                .s("book", &spec.book_path),
+                        );
+                    }
+                    if let Some(why) =
+                        crate::human_rung_verdict(weighted, h_result.n_games, spec.floor)
+                    {
+                        println!(
+                            "iter {i}: HUMAN-BOOK VETO — {why}, promotion cancelled"
+                        );
+                        decision.promote = false;
+                        decision.reason = format!("human-book veto: {why}");
+                        if sink.enabled() {
+                            sink.emit(
+                                EventBuilder::new("pool_veto")
+                                    .usize_("iter", i)
+                                    .s("anchor", "human_book")
+                                    .s("scope", "human_book")
+                                    .opt_f("anchor_win_rate", weighted)
+                                    .uint("anchor_games", h_result.n_games as u64),
+                            );
                         }
                     }
                 }
@@ -2759,6 +3154,48 @@ mod tests {
             .expect("blank/comment lines must parse");
         assert_eq!(ok.seed, 1);
         assert_eq!(ok.device, "cpu");
+    }
+
+    // --- TEST 4b: retention-ring deepwin floor (data_audit finding 4) ------- //
+    #[test]
+    fn ring_evictions_respect_deepwin_floor() {
+        // Under cap: nothing deleted.
+        assert!(plan_ring_evictions(&[true, false, false], 400).is_empty());
+
+        // No deep shards at all: plain oldest-first FIFO trim.
+        let all_spark: Vec<bool> = vec![false; 10];
+        assert_eq!(plan_ring_evictions(&all_spark, 8), vec![0, 1]);
+
+        // The audit scenario in miniature: a deep prefix followed by a spark2
+        // flood. Lexicographic-FIFO would delete every deep shard; the floor
+        // must keep deep >= 25% of the remaining ring.
+        let mut ring: Vec<bool> = Vec::new();
+        ring.extend(std::iter::repeat(true).take(20)); // oldest: all deepwin
+        ring.extend(std::iter::repeat(false).take(80)); // newest: all spark2
+        let evict = plan_ring_evictions(&ring, 60);
+        assert_eq!(evict.len(), 40);
+        let deep_left = ring
+            .iter()
+            .enumerate()
+            .filter(|(i, &d)| d && !evict.contains(i))
+            .count();
+        let total_left = ring.len() - evict.len();
+        assert!(
+            4 * deep_left >= total_left,
+            "deepwin floor violated: {deep_left} of {total_left} left"
+        );
+        assert!(deep_left >= 15, "floor should preserve ~15 of 20 deep shards, kept {deep_left}");
+
+        // All-deep ring: the floor cannot bind (share stays 100%), trim is FIFO.
+        let all_deep: Vec<bool> = vec![true; 10];
+        assert_eq!(plan_ring_evictions(&all_deep, 8), vec![0, 1]);
+
+        // Floor binding hard: 1 deep in 10 — it must never be deleted.
+        let mut one_deep: Vec<bool> = vec![false; 10];
+        one_deep[0] = true;
+        let ev = plan_ring_evictions(&one_deep, 4);
+        assert!(!ev.contains(&0), "the last deep shard must survive");
+        assert_eq!(ev.len(), 6);
     }
 
     // --- TEST 5: opening-pair gating keys (parse, env, validate) ------------ //

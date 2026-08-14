@@ -477,7 +477,110 @@ fn section_d(device: Device, half: bool, label: &str) {
     println!();
 }
 
+/// Section (o): hands-(0,0) ORACLE TABLE BUILD cost (sprint item A.7).
+///
+/// One `solve_board` is a ~13k-state retrograde DP over the real movegen; the
+/// oracle LRU pays it once per distinct wall board, so this number is the whole
+/// cost model for the endgame hooks. Pre-registered target: **< 5 ms** per
+/// build on the K4. Needs no model and no GPU — `MCTSBENCH_SECTION=oracle`.
+fn section_oracle() {
+    use quoridor::solve::{solve_board, Oracle};
+    use quoridor::{generate_all_moves, MoveBuf};
+
+    println!("=== (o) hands-(0,0) oracle table build ===");
+    let mut rng = Rng::new(0x0AC1E_D15C_0DE5);
+    let mut boards: Vec<GameState> = Vec::new();
+    while boards.len() < 24 {
+        let plies = 8 + rng.below(60);
+        let mut s = quoridor::random_state(&mut rng, plies);
+        if s.is_terminal() {
+            continue;
+        }
+        s.walls_left = [0, 0];
+        boards.push(s);
+    }
+
+    let mut worst = Duration::ZERO;
+    let total = Instant::now();
+    for s in &boards {
+        let t = Instant::now();
+        let table = solve_board(s);
+        let e = t.elapsed();
+        worst = worst.max(e);
+        // Keep the table alive past the timer so LLVM cannot elide the DP.
+        std::hint::black_box(table.status.len());
+    }
+    let mean = total.elapsed().as_secs_f64() / boards.len() as f64;
+    println!(
+        "  build: mean {:.2} ms, worst {:.2} ms over {} distinct boards (target < 5 ms)",
+        mean * 1e3,
+        worst.as_secs_f64() * 1e3,
+        boards.len()
+    );
+
+    // Amortisation: the LRU must make a repeat query free.
+    let mut oracle = Oracle::new(64);
+    let t = Instant::now();
+    for s in &boards {
+        let _ = oracle.value(s);
+    }
+    let cold = t.elapsed();
+    let t = Instant::now();
+    for _ in 0..40 {
+        for s in &boards {
+            let _ = oracle.value(s);
+        }
+    }
+    let warm = t.elapsed().as_secs_f64() / 40.0;
+    println!(
+        "  memoized query: cold {:.2} ms/board, warm {:.3} us/board ({} builds, {} hits)",
+        cold.as_secs_f64() * 1e3 / boards.len() as f64,
+        warm * 1e6 / boards.len() as f64,
+        oracle.builds,
+        oracle.hits
+    );
+
+    // Item B: the one-bitmask rules must be orders of magnitude cheaper than a
+    // build — that is the entire reason they are tested first in the leaf hook.
+    let mut probes: Vec<GameState> = Vec::new();
+    let mut buf = MoveBuf::new();
+    for s in &boards {
+        let mut c = *s;
+        for _ in 0..6 {
+            if c.is_terminal() {
+                break;
+            }
+            generate_all_moves(&c, &mut buf);
+            let n = buf.as_slice().len();
+            let mv = buf.as_slice()[rng.below(n as u32) as usize];
+            c.make_move(mv);
+            probes.push(c);
+        }
+    }
+    let t = Instant::now();
+    let mut fired = 0usize;
+    for _ in 0..50 {
+        for p in &probes {
+            if quoridor::endgame::bitmask_terminal_win(p) == Some(true) {
+                fired += 1;
+            }
+        }
+    }
+    let per = t.elapsed().as_secs_f64() / (50.0 * probes.len() as f64);
+    println!(
+        "  bitmask rules: {:.3} us/probe over {} positions ({fired} firings)\n",
+        per * 1e6,
+        probes.len()
+    );
+}
+
 fn main() {
+    // Model-free sections first: `MCTSBENCH_SECTION=oracle` must run on a box
+    // with no checkpoint and no GPU.
+    if std::env::var("MCTSBENCH_SECTION").as_deref() == Ok("oracle") {
+        section_oracle();
+        return;
+    }
     if !std::path::Path::new(MODEL).exists() {
         eprintln!("missing {MODEL}; run `python python/export_torchscript.py` first");
         std::process::exit(1);

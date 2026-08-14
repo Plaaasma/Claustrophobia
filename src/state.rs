@@ -260,6 +260,11 @@ impl GameState {
     /// Does adding a wall through posts `q = [A,M,B]` close a cycle in the live
     /// obstacle graph (so the flood-fill must run)? True iff >=2 of the 3 posts
     /// already share a component. Uses the non-mutating `find`.
+    ///
+    /// Precondition beyond DSU consistency: the base position must itself be
+    /// path-legal (both pawns retain a goal path). From a sealed base the
+    /// cycle test can pass walls an exhaustive flood would reject — divergence
+    /// is one-directional and unreachable through legal play.
     #[inline]
     pub fn dsu_closes_cycle(&self, q: [u8; 3]) -> bool {
         let a = self.dsu_find(q[0]);

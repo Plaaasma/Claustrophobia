@@ -90,6 +90,12 @@ pub struct EvalConfig {
     pub n_games: u32,
     /// MCTS simulations per move. MUST be `>= 1` (asserted).
     pub n_sims: u32,
+    /// CHALLENGER-side simulations per move; `0` (default) = use `n_sims` for
+    /// both sides (the historical symmetric behavior, byte-identical). Non-zero
+    /// enables EQUAL-WALL-CLOCK matches between nets of different speeds
+    /// (challenger_sims = time_budget x challenger pos/s) — the arch-sweep
+    /// gauntlet metric. Only the batched game paths honor it.
+    pub challenger_n_sims: u32,
     /// PUCT exploration constant (default [`DEFAULT_C_PUCT`] == 1.5).
     pub c_puct: f64,
     /// Low-temperature move-sampling schedule: small `tau_init` opening for
@@ -97,9 +103,13 @@ pub struct EvalConfig {
     pub temperature: TemperatureSchedule,
     /// Hard ply cap per game. MUST be `>= 1` (asserted). A capped game is a draw.
     pub move_cap: u32,
-    /// When BOTH players are out of walls, both sides play the optimal racing
-    /// move ([`crate::race_move`]) instead of searching — the game is a decided
-    /// foot race, so this measures nothing and only costs sims. Applies to BOTH
+    /// Once the mover's OPPONENT is out of walls, both sides play the EXACT race
+    /// move ([`crate::race_policy_move`] → [`crate::race_solve`], a full
+    /// retrograde solve — **not** the greedy [`crate::race_move`], which has no
+    /// production caller) instead of searching: with the opponent wall-less the
+    /// pawn race is decided, so a search measures nothing and only costs sims
+    /// (the shortcut still requires a PROVEN win when the mover holds walls).
+    /// Applies to BOTH
     /// roles equally (fair). `false` (default) = search every ply, byte-identical
     /// to the pre-shortcut match behavior.
     pub race_shortcut: bool,
@@ -110,6 +120,7 @@ impl Default for EvalConfig {
         EvalConfig {
             n_games: 200,
             n_sims: 160,
+            challenger_n_sims: 0,
             c_puct: DEFAULT_C_PUCT,
             // tau_final = 0.0 is strictly below crate::TAU_ARGMAX_EPS (1e-6), so
             // late play is provably deterministic argmax (draws no rng) with
@@ -172,6 +183,18 @@ pub fn play_eval_game<A: Evaluator, B: Evaluator>(
     // The `!is_terminal()` guard satisfies run_mcts's non-terminal-root
     // precondition; the n_sims >= 1 assert above satisfies the other.
     while !state.is_terminal() && ply < cfg.move_cap {
+        // EXACT ENDGAME ORACLE (sprint item A.3.2, `QUORIDOR_EVAL_ORACLE=1`,
+        // DEFAULT OFF — it changes gate results, so enabling it is its own
+        // cert). At hands-empty the position is SOLVED: play the oracle move
+        // (fastest win / draw-holding / longest resistance) for BOTH roles.
+        // It supersedes the race shortcut below, which collapses draw and loss.
+        if crate::solve::eval_oracle_enabled() {
+            if let Some((mv, _)) = crate::solve::solve_endgame_move_tl(&state) {
+                state.make_move(mv);
+                ply += 1;
+                continue;
+            }
+        }
         // Wall-less race: both roles play the optimal racing move (no search, no
         // rng draw) — the game is already decided, only the outcome matters.
         if cfg.race_shortcut {
@@ -267,6 +290,15 @@ pub fn play_eval_game_batched_asym<A: BatchEvaluator, B: BatchEvaluator>(
     let mut ply = 0u32;
 
     while !state.is_terminal() && ply < cfg.move_cap {
+        // Exact endgame oracle — identical semantics to [`play_eval_game`]
+        // (sprint item A.3.2, `QUORIDOR_EVAL_ORACLE=1`, DEFAULT OFF).
+        if crate::solve::eval_oracle_enabled() {
+            if let Some((mv, _)) = crate::solve::solve_endgame_move_tl(&state) {
+                state.make_move(mv);
+                ply += 1;
+                continue;
+            }
+        }
         // Wall-less race shortcut — identical semantics to [`play_eval_game`].
         if cfg.race_shortcut {
             // Mate-in-1: play it, skip the search (and the race solve).
@@ -301,7 +333,13 @@ pub fn play_eval_game_batched_asym<A: BatchEvaluator, B: BatchEvaluator>(
             bc_chall.solver = true;
         }
         let res = if challenger_to_move {
-            run_mcts_batched(state, challenger, cfg.n_sims, cfg.c_puct, bc_chall)
+            run_mcts_batched(
+                state,
+                challenger,
+                if cfg.challenger_n_sims > 0 { cfg.challenger_n_sims } else { cfg.n_sims },
+                cfg.c_puct,
+                bc_chall,
+            )
         } else {
             run_mcts_batched(state, champion, cfg.n_sims, cfg.c_puct, bc_champ)
         };
@@ -349,6 +387,16 @@ impl MatchResult {
         } else {
             self.challenger_score() / self.n_games as f64
         }
+    }
+
+    /// `true` iff this match actually carries data. Callers that apply a
+    /// THRESHOLD must check this: [`challenger_win_rate`] reports a
+    /// dead-even `0.5` for an empty match, which reads as "healthy" to any
+    /// `< floor` test and as "not promotable" to any `>= threshold` test —
+    /// i.e. an eval that silently played zero games is indistinguishable
+    /// from a genuine draw.
+    pub fn has_data(&self) -> bool {
+        self.n_games > 0
     }
 
     /// Elo difference (challenger − champion) implied by the win-rate.
@@ -455,6 +503,53 @@ impl PairMatchResult {
     /// Pair-level GSPRT LLR ([`gsprt_llr_pentanomial`]) between `elo0`/`elo1`.
     pub fn llr(&self, elo0: f64, elo1: f64) -> f64 {
         gsprt_llr_pentanomial(self.penta, elo0, elo1)
+    }
+
+    /// Standard error of [`MatchResult::challenger_win_rate`], estimated from
+    /// the OBSERVED pentanomial spread rather than assumed.
+    ///
+    /// The per-game binomial `sqrt(0.25 / n_games)` is wrong in BOTH directions
+    /// here and must never be used on this match type:
+    /// - the two games of a pair share an opening AND a CRN seed, so they are
+    ///   strongly correlated — on the real prod11 gate 71% of pairs land in the
+    ///   WL/DD bin and the true SE is 0.037, not the binomial 0.050;
+    /// - from a SINGLE start position the pairs themselves correlate (only the
+    ///   low-temperature opening plies diverge), and the measured anchor-pool
+    ///   rungs run 1.8x-20x the paired variance (N_eff 56 down to 5 of 100).
+    ///
+    /// Estimator: pair scores `a_k = k/4` in `[0, 1]` (the same units as the
+    /// per-game win-rate), sample variance over pairs, `sqrt(var / n_pairs)`.
+    /// KT-regularized exactly like [`gsprt_llr_pentanomial`] so a degenerate
+    /// one-bin histogram returns a finite positive SE instead of `0`.
+    /// Returns `None` when there are no pairs.
+    pub fn win_rate_se(&self) -> Option<f64> {
+        let n = self.pairs();
+        if n == 0 {
+            return None;
+        }
+        let a = [0.0f64, 0.25, 0.5, 0.75, 1.0];
+        let reg: Vec<f64> = self.penta.iter().map(|&c| c as f64 + 0.5).collect();
+        let reg_n: f64 = reg.iter().sum();
+        let s: f64 = reg.iter().zip(a).map(|(c, v)| c * v).sum::<f64>() / reg_n;
+        let var: f64 = reg.iter().zip(a).map(|(c, v)| c * (v - s).powi(2)).sum::<f64>() / reg_n;
+        Some((var / n as f64).sqrt())
+    }
+
+    /// One-sided lower confidence bound on the challenger win-rate at
+    /// `z` standard errors (`z = 1.645` => 95%). `None` when there is no data.
+    ///
+    /// Use this — never the raw point estimate — on the LOSING side of a VETO:
+    /// a veto that fires on a point estimate whose SE is 0.12 is a coin flip.
+    pub fn win_rate_lcb(&self, z: f64) -> Option<f64> {
+        self.win_rate_se()
+            .map(|se| self.result.challenger_win_rate() - z * se)
+    }
+
+    /// One-sided UPPER confidence bound, the companion of
+    /// [`win_rate_lcb`](PairMatchResult::win_rate_lcb).
+    pub fn win_rate_ucb(&self, z: f64) -> Option<f64> {
+        self.win_rate_se()
+            .map(|se| self.result.challenger_win_rate() + z * se)
     }
 }
 
@@ -810,6 +905,7 @@ mod tests {
             },
             move_cap: 400,
             race_shortcut: false,
+            challenger_n_sims: 0,
         }
     }
 
@@ -988,6 +1084,61 @@ mod tests {
         }
         assert_ne!(starts[0], starts[1]);
         starts
+    }
+
+    // --- 6b. measured win-rate SE / confidence bounds ------------------------ //
+    #[test]
+    fn win_rate_se_is_the_measured_pair_spread_not_the_binomial() {
+        // The REAL prod11 gate histogram at iter 11 (runs/audit_aug11):
+        // 50 colour-swapped pairs, 42 of them in the WL/DD bin.
+        let m = PairMatchResult {
+            result: MatchResult {
+                n_games: 100,
+                challenger_wins: 54,
+                champion_wins: 45,
+                draws: 1,
+            },
+            penta: [1, 1, 42, 0, 6],
+        };
+        let se = m.win_rate_se().expect("50 pairs is data");
+        // sqrt(0.25 / 100) = 0.05 is the INDEPENDENT-games figure quoted in the
+        // config comments. CRN pairing makes the real match materially tighter,
+        // which makes a fixed win-rate threshold LOOSER, not safer.
+        assert!(se < 0.045, "paired SE {se} must beat the binomial 0.05");
+        assert!(se > 0.02, "paired SE {se} must not collapse to ~0");
+        let wr = m.result.challenger_win_rate();
+        assert!((m.win_rate_lcb(1.645).unwrap() - (wr - 1.645 * se)).abs() < 1e-12);
+        assert!((m.win_rate_ucb(1.645).unwrap() - (wr + 1.645 * se)).abs() < 1e-12);
+
+        // A degenerate one-bin histogram must NOT report zero uncertainty: the
+        // KT pseudo-counts keep a clean sweep from certifying itself.
+        let sweep = PairMatchResult {
+            result: MatchResult {
+                n_games: 20,
+                challenger_wins: 20,
+                champion_wins: 0,
+                draws: 0,
+            },
+            penta: [0, 0, 0, 0, 10],
+        };
+        assert!(sweep.win_rate_se().unwrap() > 0.0);
+
+        // No pairs => NO estimate. challenger_win_rate() still reports a
+        // dead-even 0.5 for an empty match (a silent "healthy" reading to any
+        // `< floor` veto), so every threshold caller must gate on has_data().
+        let empty = PairMatchResult {
+            result: MatchResult {
+                n_games: 0,
+                challenger_wins: 0,
+                champion_wins: 0,
+                draws: 0,
+            },
+            penta: [0; 5],
+        };
+        assert!(empty.win_rate_se().is_none());
+        assert!(empty.win_rate_lcb(1.645).is_none());
+        assert!(!empty.result.has_data());
+        assert_eq!(empty.result.challenger_win_rate(), 0.5);
     }
 
     // --- 7. pentanomial LLR sanity ------------------------------------------ //
