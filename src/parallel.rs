@@ -65,7 +65,7 @@ pub enum AnyEvaluator {
     /// The TensorRT inference backend (docs/trt_probe.md — ~7x forward on GB10).
     #[cfg(all(feature = "nn-trt", target_os = "linux", trt_engine))]
     Trt(crate::nn_trt::TrtEvaluator),
-    /// The ONNX Runtime backend (CUDA EP; the Windows counterpart to TRT).
+    /// The ONNX Runtime backend (CUDA EP; the Windows counterpart to TRT; CoreML on macOS).
     #[cfg(feature = "nn-ort")]
     Ort(crate::nn_ort::OrtEvaluator),
 }
@@ -108,6 +108,15 @@ impl AnyEvaluator {
             #[cfg(feature = "nn-ort")]
             AnyEvaluator::Ort(_) => "ort",
         }
+    }
+}
+
+/// Lets a search run directly on whichever backend was selected (webserve).
+impl BatchEvaluator for AnyEvaluator {
+    fn evaluate_batch(&self, states: &[GameState]) -> Vec<EvalResult> {
+        let mut out = Vec::with_capacity(states.len());
+        self.evaluate_batch_pinned(states, &mut out);
+        out
     }
 }
 

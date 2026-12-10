@@ -71,6 +71,35 @@ Open **http://127.0.0.1:8080** in your browser. Pick a side, pick a strength (th
 
 That's it.
 
+### Apple silicon (Mac GPU)
+
+The web app can run the network on a Mac's GPU through ONNX Runtime's CoreML provider. Build and export with torch 2.10.0 (the version `tch` 0.23 links):
+
+```bash
+pip install torch==2.10.0 onnx "onnxruntime>=1.22"   # onnxruntime 1.32.0 tested
+export LIBTORCH_USE_PYTORCH=1
+cargo build --release --features nn,nn-ort
+python python/export_coreml_onnx.py webapp/champion.pt webapp/champion.onnx   # --fp16: faster, less exact
+```
+
+The last line should start with `coreml CPUAndGPU (batch 64, every node on CoreML)`. Run:
+
+```bash
+export DYLD_LIBRARY_PATH="$(python -c 'import torch,os;print(os.path.dirname(torch.__file__))')/lib"
+export ORT_DYLIB_PATH="$(python -c 'import onnxruntime,glob,os;print(glob.glob(os.path.dirname(onnxruntime.__file__)+"/capi/libonnxruntime*.dylib")[0])')"
+QUORIDOR_BACKEND=ort QUORIDOR_ORT_MODEL=webapp/champion.onnx ./target/release/webserve
+```
+
+The log should show `ONNX Runtime session ready (... CoreML EP ...)`. "Bot device: GPU" in the browser then uses it; "CPU" stays on libtorch. If the session cannot be built, the log says why and the app runs on the CPU.
+
+Startup compiles one CoreML model per batch size (1, 8, 16, 64, 256). On an M5 Pro that took 13 s, against 0.4 s for a CPU-only start. Stopping webserve with Ctrl-C leaves those compiled models in `$TMPDIR` (about 440 MB for fp32, 280 MB for fp16); delete them or let macOS clear its temp folder.
+
+To check the export against the libtorch net, run `QUORIDOR_PLANES=20 ./target/release/ort_accept webapp/champion.pt webapp/champion.onnx` (20 = the v1.3 net's input planes). It ends with `verdict=ACCEPT` or `verdict=REFUSE`.
+
+| Mac | 1,600 sims, CPU | 1,600 sims, GPU fp32 | 1,600 sims, GPU fp16 | 25,600 sims, GPU fp32 |
+|---|---|---|---|---|
+| M5 Pro | 2.5 s | 0.46 s | 0.38 s | 5.3 s (search stopped at 16,940 sims) |
+
 ---
 
 ## What's in the box
