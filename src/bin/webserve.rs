@@ -34,6 +34,9 @@
 //!   QUORIDOR_CPUCT        default PUCT constant         (default 1.5; per-request `c_puct`)
 //!   QUORIDOR_MOVECAP      hard ply cap (draw)          (default 400)
 //!   QUORIDOR_PORT         listen port                  (default 8080)
+//!   QUORIDOR_BACKEND=ort  serve the GPU slot from the ONNX Runtime backend
+//!                         (QUORIDOR_ORT_MODEL + ORT_DYLIB_PATH; CoreML on macOS,
+//!                         see python/export_coreml_onnx.py); tch on any failure.
 //!
 //! Run (PowerShell):
 //! ```text
@@ -51,6 +54,7 @@ use std::thread;
 
 use quoridor::mcts::BatchedConfig;
 use quoridor::nn::TchEvaluator;
+use quoridor::parallel::{trt_backend_from_env, AnyEvaluator};
 use quoridor::{generate_all_moves, index_to_move, reaches, GameState, Move, MoveBuf, GOAL};
 
 // ----------------------------------------------------------------------------
@@ -89,6 +93,17 @@ fn detect_planes(checkpoint: &str) -> usize {
         Err(e) => eprintln!("planes probe: load failed ({e}) — defaulting 16"),
     }
     16
+}
+
+/// The ONNX Runtime evaluator for the GPU slot (256 = the search's widest wave),
+/// or `None` on any load failure (logged). Only `ort` is honoured here; other
+/// `QUORIDOR_BACKEND` values are ignored.
+fn ort_from_env() -> Option<AnyEvaluator> {
+    if env::var("QUORIDOR_BACKEND").ok().as_deref() == Some("ort") {
+        trt_backend_from_env(256)
+    } else {
+        None
+    }
 }
 
 /// `Some(side)` if a pawn has reached its goal row, else `None` (mirrors `eval::winner`).
@@ -275,11 +290,12 @@ impl Game {
 /// Everything the request handlers touch, behind one Mutex.
 struct AppState {
     game: Game,
-    /// Pre-loaded evaluators for OUR bot. CPU is always present; CUDA is loaded at
-    /// startup when a GPU is available (both from the same checkpoint). Requests
-    /// serialize under the mutex, so holding both is cheap (~2.8 MB net).
-    ev_cpu: std::sync::Arc<TchEvaluator>,
-    ev_cuda: Option<std::sync::Arc<TchEvaluator>>,
+    /// Pre-loaded evaluators for OUR bot. CPU is always present; the GPU slot
+    /// `ev_cuda` is loaded at startup when a GPU is available (tch CUDA from the
+    /// same checkpoint, or the ONNX Runtime model under QUORIDOR_BACKEND=ort).
+    /// Requests serialize under the mutex, so holding both is cheap (~2.8 MB net).
+    ev_cpu: std::sync::Arc<AnyEvaluator>,
+    ev_cuda: Option<std::sync::Arc<AnyEvaluator>>,
     /// Startup default MCTS sims / PUCT — used when a request omits them.
     sims: u32,
     cpuct: f64,
@@ -623,7 +639,7 @@ fn engine_advance(
     // the sims budget (sims then only serves as the 10M runaway backstop).
     movetime_ms: Option<u64>,
     cpuct: f64,
-    ev: &TchEvaluator,
+    ev: &AnyEvaluator,
     move_cap: u32,
     batch_l: usize,
     model_gen: u64,
@@ -1308,9 +1324,14 @@ fn handle_client(stream: TcpStream, app: Arc<Mutex<AppState>>) -> io::Result<()>
                     return Ok(());
                 }
             };
-            let new_cuda = if want_cuda {
+            // The ORT model is re-read from QUORIDOR_ORT_MODEL (re-export it first).
+            let new_cuda = if !want_cuda {
+                None
+            } else if let Some(ev) = ort_from_env() {
+                Some(ev)
+            } else {
                 match TchEvaluator::with_config(&checkpoint, tch::Device::Cuda(0), cuda_half) {
-                    Ok(e) => Some(e),
+                    Ok(e) => Some(e.into()),
                     Err(e) => {
                         json_err(
                             &stream,
@@ -1320,11 +1341,9 @@ fn handle_client(stream: TcpStream, app: Arc<Mutex<AppState>>) -> io::Result<()>
                         return Ok(());
                     }
                 }
-            } else {
-                None
             };
             let mut app = app.lock().unwrap();
-            app.ev_cpu = std::sync::Arc::new(new_cpu);
+            app.ev_cpu = std::sync::Arc::new(new_cpu.into());
             app.ev_cuda = new_cuda.map(std::sync::Arc::new);
             app.model_gen += 1;
             eprintln!("model hot-reloaded from {} (gen {})", app.checkpoint, app.model_gen);
@@ -1624,7 +1643,7 @@ fn handle_client(stream: TcpStream, app: Arc<Mutex<AppState>>) -> io::Result<()>
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .map(|v| v.clamp(0.01, 100.0))
                 .unwrap_or(app.cpuct);
-            let ev: &TchEvaluator = if use_cuda {
+            let ev: &AnyEvaluator = if use_cuda {
                 app.ev_cuda.as_deref().unwrap()
             } else {
                 &app.ev_cpu
@@ -1725,14 +1744,19 @@ fn main() {
     // logit tolerance vs fp32 — no practical strength change). CPU stays fp32.
     let cuda_half = env_str("QUORIDOR_FP16", "0") == "1";
     let cuda_available = tch::Cuda::is_available();
-    let ev_cuda = if cuda_available {
+    // QUORIDOR_BACKEND=ort takes the GPU slot; unset or failed, the slot stays
+    // the tch CUDA evaluator.
+    let ev_ort = ort_from_env();
+    let ev_cuda = if ev_ort.is_some() {
+        ev_ort
+    } else if cuda_available {
         match TchEvaluator::with_config(&checkpoint, tch::Device::Cuda(0), cuda_half) {
             Ok(e) => {
                 println!(
                     "CUDA evaluator loaded (Device::Cuda(0), {}).",
                     if cuda_half { "fp16" } else { "fp32" }
                 );
-                Some(e)
+                Some(e.into())
             }
             Err(e) => {
                 eprintln!("CUDA is available but the CUDA evaluator failed to load ({e}); GPU disabled.");
@@ -1759,7 +1783,7 @@ fn main() {
 
     let app = Arc::new(Mutex::new(AppState {
         game: Game::new(),
-        ev_cpu: std::sync::Arc::new(ev_cpu),
+        ev_cpu: std::sync::Arc::new(ev_cpu.into()),
         ev_cuda: ev_cuda.map(std::sync::Arc::new),
         sims,
         cpuct,

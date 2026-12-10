@@ -111,6 +111,15 @@ impl AnyEvaluator {
     }
 }
 
+/// Lets a search run directly on whichever backend was selected (webserve).
+impl BatchEvaluator for AnyEvaluator {
+    fn evaluate_batch(&self, states: &[GameState]) -> Vec<EvalResult> {
+        let mut out = Vec::with_capacity(states.len());
+        self.evaluate_batch_pinned(states, &mut out);
+        out
+    }
+}
+
 impl From<TchEvaluator> for AnyEvaluator {
     fn from(e: TchEvaluator) -> Self {
         AnyEvaluator::Tch(e)
